@@ -16,7 +16,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import DateTimePicker from '@react-native-community/datetimepicker';
-import { savePlayer, ROLES, ROLE_COLORS, STRENGTH_VALUES } from '../../src/api';
+import { savePlayer, ROLES, ROLE_COLORS, STRENGTH_VALUES, formatDateToYYYYMMDD } from '../../src/api';
 import { useTheme } from '../../src/ThemeContext';
 
 export default function AddPlayerScreen() {
@@ -93,7 +93,7 @@ export default function AddPlayerScreen() {
         name: name.trim() || undefined,
         surname: surname.trim() || undefined,
         phone: phone.trim() || undefined,
-        date_of_birth: dob.toISOString().split('T')[0],
+        date_of_birth: formatDateToYYYYMMDD(dob),
         role,
         strength,
         group_id: groupId,

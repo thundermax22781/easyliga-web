@@ -25,6 +25,7 @@
 
 @rem Set local scope for the variables with windows NT shell
 if "%OS%"=="Windows_NT" setlocal
+set "JAVA_HOME=C:\Users\mr_ma\.jdks\jbr-21.0.11"
 
 set DIRNAME=%~dp0
 if "%DIRNAME%"=="" set DIRNAME=.

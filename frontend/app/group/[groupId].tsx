@@ -26,6 +26,7 @@ import * as Sharing from 'expo-sharing';
 import * as Clipboard from 'expo-clipboard';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
+import * as Notifications from 'expo-notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import ViewShot from 'react-native-view-shot';
 import DateTimePicker from '@react-native-community/datetimepicker';
@@ -43,12 +44,14 @@ import {
   importPlayersExcel,
   exportPlayersExcel,
   calculateStandings,
+  compareTournamentTeams,
   generateTournamentSchedule,
   resetTournament,
   resetTournamentResults,
   syncCloudData,
   createFullBackup,
   restoreFullBackup,
+  generateAiTeamLogo,
   ROLE_COLORS,
   JERSEY_COLORS,
   ROLES,
@@ -94,6 +97,13 @@ export default function GroupDetailScreen() {
   const [teamSearch, setTeamSearch] = useState('');
   const [teamSelectedRole, setTeamSelectedRole] = useState<string | null>(null);
   const [showIndividualStrength, setShowIndividualStrength] = useState(false);
+  const [captainStep, setCaptainStep] = useState<number>(-1); // -1: off, 0..N-1: current captain index
+  const [captainIds, setCaptainIds] = useState<string[]>([]);
+  const [tempPlayerOverrides, setTempPlayerOverrides] = useState<Record<string, { role?: string, strength?: number }>>({});
+  const [numMatchesToGenerate, setNumMatchesToGenerate] = useState<number>(1);
+  const [pairingVariantIndex, setPairingVariantIndex] = useState<number>(0);
+  const [multiMatchDescriptions, setMultiMatchDescriptions] = useState<string[]>(['', '', '']);
+  const [multiMatchModalIndex, setMultiMatchModalIndex] = useState<number>(0);
 
   // Match Result State
   const [showResultModal, setShowResultModal] = useState(false);
@@ -116,12 +126,32 @@ export default function GroupDetailScreen() {
   const [editRosterB, setEditRosterB] = useState<Player[]>([]);
   const [showRosterAddSelector, setShowRosterAddSelector] = useState<'a' | 'b' | null>(null);
 
+  // AI Logo Generator State
+  const [logoPickerTeamKey, setLogoPickerTeamKey] = useState<string | null>(null);
+  const [showAiLogoModal, setShowAiLogoModal] = useState(false);
+  const [aiLogoTeamKey, setAiLogoTeamKey] = useState<string>('a');
+  const [aiPromptText, setAiPromptText] = useState<string>('');
+  const [generatingAiLogo, setGeneratingAiLogo] = useState<boolean>(false);
+  const [generatedAiLogoUri, setGeneratedAiLogoUri] = useState<string | null>(null);
+  const [aiLogoError, setAiLogoError] = useState<string | null>(null);
+  const [aiRegenCooldown, setAiRegenCooldown] = useState<number>(0);
+  const [globalAiCooldownEnd, setGlobalAiCooldownEnd] = useState<number>(0);
+
+  useEffect(() => {
+    if (aiRegenCooldown > 0) {
+      const timer = setTimeout(() => {
+        setAiRegenCooldown(prev => prev - 1);
+      }, 1000);
+      return () => clearTimeout(timer);
+    }
+  }, [aiRegenCooldown]);
+
 
   // Settings / Config
   const [showConfig, setShowConfig] = useState(false);
   const [allGroups, setAllGroups] = useState<Group[]>([]);
   const [showLinkModal, setShowLinkModal] = useState(false);
-  const [showTieBreakerSelector, setShowTieBreakerSelector] = useState<{ num: number } | null>(null);
+  const [showTieBreakerSelector, setShowTieBreakerSelector] = useState<{ num: number, mode?: 'championship' | 'tournament' } | null>(null);
   const [showImportPlayersModal, setShowImportPlayersModal] = useState(false);
   const [importingPlayers, setImportingPlayers] = useState(false);
   const [showKnockoutBuilder, setShowKnockoutBuilder] = useState(false);
@@ -150,6 +180,13 @@ export default function GroupDetailScreen() {
   const [matchLocation, setMatchLocation] = useState('');
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [showTimePicker, setShowTimePicker] = useState(false);
+  const [showDynamicFormDatePicker, setShowDynamicFormDatePicker] = useState(false);
+  const [tempCustomDateStr, setTempCustomDateStr] = useState<string>('');
+  const [standingsStartDate, setStandingsStartDate] = useState<Date | null>(null);
+  const [standingsEndDate, setStandingsEndDate] = useState<Date | null>(null);
+  const [showStandingsStartDatePicker, setShowStandingsStartDatePicker] = useState(false);
+  const [showStandingsEndDatePicker, setShowStandingsEndDatePicker] = useState(false);
+  const [tempStandingsDateStr, setTempStandingsDateStr] = useState<string>('');
 
   const viewShotRef = useRef<ViewShot>(null);
   const [sharing, setSharing] = useState(false);
@@ -163,6 +200,8 @@ export default function GroupDetailScreen() {
   const [showBonusSettingsModal, setShowBonusSettingsModal] = useState(false);
   const [showSharingSettingsModal, setShowSharingSettingsModal] = useState(false);
   const [showCalcettoSettingsModal, setShowCalcettoSettingsModal] = useState(false);
+  const [showTournamentSettingsModal, setShowTournamentSettingsModal] = useState(false);
+  const [tournamentStepIndex, setTournamentStepIndex] = useState(0);
   const [calcettoStepIndex, setCalcettoStepIndex] = useState(0);
   const [bonusStepIndex, setBonusStepIndex] = useState(0);
   const [sharingStepIndex, setSharingStepIndex] = useState(0);
@@ -172,7 +211,9 @@ export default function GroupDetailScreen() {
   const matchesListViewShotRef = useRef<ViewShot>(null);
   const playersListViewShotRef = useRef<ViewShot>(null);
   const teamDetailsViewShotRef = useRef<ViewShot>(null);
+  const podiumViewShotRef = useRef<ViewShot>(null);
   const [sharingTeamDetails, setSharingTeamDetails] = useState<any>(null);
+  const [sharingPodium, setSharingPodium] = useState(false);
 
 
 
@@ -373,6 +414,7 @@ export default function GroupDetailScreen() {
         setMatchType(currentGroup.match_type || 5);
         setNumTeams(currentGroup.group_type === 'tournament' ? (currentGroup.num_teams || 4) : 2);
         setNumGroups(currentGroup.num_groups || 1);
+        setNumMatchesToGenerate(currentGroup.num_matches_to_generate || 1);
       }
 
       setLoading(false);
@@ -399,20 +441,48 @@ export default function GroupDetailScreen() {
     }
   };
 
+  const filteredMatchesForStandings = React.useMemo(() => {
+    return matches.filter(m => {
+      if (!m.date) return false;
+      const mDate = new Date(m.date);
+      if (isNaN(mDate.getTime())) return false;
+
+      if (standingsStartDate) {
+        const start = new Date(standingsStartDate);
+        start.setHours(0, 0, 0, 0);
+        if (mDate.getTime() < start.getTime()) return false;
+      }
+
+      if (standingsEndDate) {
+        const end = new Date(standingsEndDate);
+        end.setHours(23, 59, 59, 999);
+        if (mDate.getTime() > end.getTime()) return false;
+      }
+
+      return true;
+    });
+  }, [matches, standingsStartDate, standingsEndDate]);
+
+  useEffect(() => {
+    if (groupId && players.length > 0 && matches.length > 0) {
+      calculateStandings(groupId, players, filteredMatchesForStandings).then(s => setStandings(s));
+    }
+  }, [groupId, players, filteredMatchesForStandings]);
+
   const togglePlayer = (id: string) => {
     const next = new Set(selectedIds);
     if (next.has(id)) {
       next.delete(id);
     } else {
       // In modalità manuale il limite è matchType (una squadra alla volta)
-      const limit = manualStep !== -1 ? matchType : (group?.group_type === 'tournament' ? matchType * numTeams : matchType * 2);
+      const limit = manualStep !== -1 ? matchType : (group?.group_type === 'tournament' ? matchType * numTeams : matchType * 2 * numMatchesToGenerate);
       if (next.size >= limit) return;
 
       const playerToAdd = players.find(p => p.id === id);
       if (playerToAdd?.role === 'Portiere') {
         const selectedGks = players.filter(p => next.has(p.id) && p.role === 'Portiere').length;
         // In manuale max 1 portiere per squadra, altrimenti limite totale
-        const gkLimit = manualStep !== -1 ? 1 : (group?.group_type === 'tournament' ? numTeams : 2);
+        const gkLimit = manualStep !== -1 ? 1 : (group?.group_type === 'tournament' ? numTeams : 2 * numMatchesToGenerate);
         if (selectedGks >= gkLimit) {
           Alert.alert('Limite Portieri', manualStep !== -1 ? 'Una squadra può avere un solo portiere.' : `Puoi selezionare al massimo ${gkLimit} portieri.`);
           return;
@@ -427,14 +497,14 @@ export default function GroupDetailScreen() {
 
   const selectAll = () => {
     if (manualStep !== -1) return; // Disabilita "Tutti" in modalità manuale
-    const limit = group?.group_type === 'tournament' ? matchType * numTeams : matchType * 2;
+    const limit = group?.group_type === 'tournament' ? matchType * numTeams : matchType * 2 * numMatchesToGenerate;
     if (selectedIds.size > 0) {
       setSelectedIds(new Set());
     } else {
       // Seleziona i primi N giocatori rispettando il limite dei portieri
       const next = new Set<string>();
       let gksCount = 0;
-      const gkLimit = group?.group_type === 'tournament' ? numTeams : 2;
+      const gkLimit = group?.group_type === 'tournament' ? numTeams : 2 * numMatchesToGenerate;
 
       for (const p of filteredPlayersForTeams) {
         if (next.size >= limit) break;
@@ -508,13 +578,47 @@ export default function GroupDetailScreen() {
 
   };
 
-  const handleGenerate = async (manual = false) => {
+  const startCaptainSelection = () => {
+    const numCaptainsNeeded = group?.group_type === 'tournament' ? numTeams : (numMatchesToGenerate * 2);
+    const requiredPlayers = group?.group_type === 'tournament' ? (matchType * numTeams) : (matchType * 2 * numMatchesToGenerate);
+    if (selectedIds.size !== requiredPlayers) {
+      return Alert.alert(
+        'Selezione Giocatori Mancante',
+        `Seleziona prima tutti i ${requiredPlayers} giocatori che parteciperanno alla partita per poter scegliere i ${numCaptainsNeeded} capitani.`
+      );
+    }
+    setCaptainStep(0);
+    setCaptainIds([]);
+  };
+
+  const handleSelectCaptain = (playerId: string) => {
+    if (!selectedIds.has(playerId)) return;
+    const numCaptainsNeeded = group?.group_type === 'tournament' ? numTeams : (numMatchesToGenerate * 2);
+
+    if (captainIds.includes(playerId)) {
+      Alert.alert('Capitano Già Selezionato', 'Scegli un giocatore diverso per questo capitano.');
+      return;
+    }
+
+    const newCaptains = [...captainIds, playerId];
+    setCaptainIds(newCaptains);
+
+    if (newCaptains.length < numCaptainsNeeded) {
+      setCaptainStep(newCaptains.length);
+    } else {
+      setCaptainStep(-1);
+      handleGenerate(false, newCaptains);
+    }
+  };
+
+  const handleGenerate = async (manual = false, captainIdsFix?: string[]) => {
     if (manual) {
       startManualSelection();
       return;
     }
 
-    const requiredPlayers = group?.group_type === 'tournament' ? matchType * numTeams : matchType * 2;
+    const totalNumTeams = group?.group_type === 'tournament' ? numTeams : (numMatchesToGenerate * 2);
+    const requiredPlayers = group?.group_type === 'tournament' ? (matchType * numTeams) : (matchType * 2 * numMatchesToGenerate);
 
     if (selectedIds.size < requiredPlayers) {
       const missing = requiredPlayers - selectedIds.size;
@@ -537,23 +641,32 @@ export default function GroupDetailScreen() {
       const useDynamicForm = group?.use_dynamic_form === true;
       const selectedPlayersList = players.filter(p => selectedIds.has(p.id));
       const modifiedPlayers = selectedPlayersList.map(p => {
-        let effStr = p.strength;
-        if (useSpider && spiderScoresMap[p.id] !== undefined && spiderScoresMap[p.id] > 0) {
-          effStr = spiderScoresMap[p.id];
-        } else if (useDynamicForm) {
-          if (p.form_trend === 'up') effStr = Math.min(10.0, Number((p.strength + 0.5).toFixed(1)));
-          else if (p.form_trend === 'down') effStr = Math.max(1.0, Number((p.strength - 0.5).toFixed(1)));
+        const override = tempPlayerOverrides[p.id];
+        let role = override?.role || p.role;
+        let effStr = override?.strength !== undefined ? override.strength : p.strength;
+
+        if (override?.strength === undefined) {
+          if (useSpider && spiderScoresMap[p.id] !== undefined && spiderScoresMap[p.id] > 0) {
+            effStr = spiderScoresMap[p.id];
+          } else if (useDynamicForm) {
+            if (p.form_trend === 'up') effStr = Math.min(10.0, Number((p.strength + 0.5).toFixed(1)));
+            else if (p.form_trend === 'down') effStr = Math.max(1.0, Number((p.strength - 0.5).toFixed(1)));
+          }
         }
-        return { ...p, strength: effStr };
+
+        return { ...p, role, strength: effStr };
       });
+
+      const capsToUse = captainIdsFix || captainIds;
 
       const res = await generateTeams(
         Array.from(selectedIds),
         matchType,
         groupId as string,
-        group?.group_type === 'tournament' ? numTeams : 2,
-        teams?.team_a.map(p => p.id),
-        modifiedPlayers
+        totalNumTeams,
+        teams?.team_a?.map(p => p.id),
+        modifiedPlayers,
+        capsToUse.length > 0 ? capsToUse : undefined
       );
 
       if (teams) {
@@ -592,9 +705,9 @@ export default function GroupDetailScreen() {
       }
 
       setTeams(res);
-    } catch (e) {
-
-      Alert.alert('Errore', 'Generazione fallita');
+    } catch (e: any) {
+      console.error("Generate Error:", e);
+      Alert.alert('Errore Generazione', `Impossibile generare le squadre: ${e?.message || 'Errore sconosciuto'}`);
     } finally {
       setGenerating(false);
     }
@@ -859,16 +972,24 @@ export default function GroupDetailScreen() {
   };
 
   const handleGenerateGirone = async () => {
-    if (!teams || !teams.teams) return;
+    if (!teams) return;
+    const teamsList = teams.teams || [
+      { players: teams.team_a || [], name: teams.team_a_name || 'Squadra A', color: teams.team_a_color || 'Bianca', logo: teams.team_a_logo, key: 'a', assigned_group: 1 },
+      { players: teams.team_b || [], name: teams.team_b_name || 'Squadra B', color: teams.team_b_color || 'Rossa', logo: teams.team_b_logo, key: 'b', assigned_group: 1 }
+    ];
+
+    if (teamsList.length < 2) {
+      return Alert.alert('Errore', 'Servono almeno 2 squadre per generare il girone.');
+    }
 
     // Validazione bilanciamento gironi
-    const numGroups = group?.num_groups || 1;
-    if (numGroups > 1) {
+    const numGroupsCount = group?.num_groups || 1;
+    if (numGroupsCount > 1) {
       const groupCounts: Record<number, number> = {};
       // Inizializziamo i contatori per tutti i gironi previsti
-      for (let i = 1; i <= numGroups; i++) groupCounts[i] = 0;
+      for (let i = 1; i <= numGroupsCount; i++) groupCounts[i] = 0;
 
-      teams.teams.forEach((t: any) => {
+      teamsList.forEach((t: any) => {
         const g = t.assigned_group || 1;
         groupCounts[g] = (groupCounts[g] || 0) + 1;
       });
@@ -892,11 +1013,12 @@ export default function GroupDetailScreen() {
 
     setGenerating(true);
     try {
-      await generateTournamentSchedule(teams.teams, groupId as string, group?.num_groups || 1, matchLocation, matchDate);
-      Alert.alert('Successo', 'Girone generato correttamente! Trovi tutte le partite nella tab Risultati.');
+      await generateTournamentSchedule(teamsList, groupId as string, numGroupsCount, matchLocation, matchDate);
       setTeams(null);
+      setSelectedGirone(1);
       setActiveTab('matches');
-      loadData();
+      await loadData();
+      Alert.alert('Successo', 'Girone generato correttamente! Trovi tutte le partite nella tab Risultati.');
     } catch (e: any) {
       console.error("Generate Girone Error:", e);
       Alert.alert('Errore', `Impossibile generare il girone: ${e.message || 'Errore sconosciuto'}`);
@@ -1021,13 +1143,21 @@ export default function GroupDetailScreen() {
 
   const handleUpdatePlayerTemp = () => {
     if (!showPlayerEditor || !teams) return;
+    const playerId = showPlayerEditor.id;
+
+    // Registra la modifica temporanea nello stato globale del menu genera
+    setTempPlayerOverrides(prev => ({
+      ...prev,
+      [playerId]: { role: tempRole, strength: tempStrength }
+    }));
+
     const newTeams = { ...teams };
 
     if (showPlayerEditor.team === 'a' || showPlayerEditor.team === 'b') {
       const teamKey = showPlayerEditor.team === 'a' ? 'team_a' : 'team_b';
       const strengthKey = showPlayerEditor.team === 'a' ? 'team_a_total_strength' : 'team_b_total_strength';
-      newTeams[teamKey] = newTeams[teamKey].map(p => p.id === showPlayerEditor.id ? { ...p, role: tempRole, strength: tempStrength } : p);
-      newTeams[strengthKey] = Number(newTeams[teamKey].reduce((acc, p) => acc + p.strength, 0).toFixed(1));
+      newTeams[teamKey] = newTeams[teamKey].map(p => p.id === playerId ? { ...p, role: tempRole, strength: tempStrength } : p);
+      newTeams[strengthKey] = Number(newTeams[teamKey].reduce((acc, p) => acc + (p.id === playerId ? tempStrength : (tempPlayerOverrides[p.id]?.strength ?? p.strength)), 0).toFixed(1));
     }
 
     if (newTeams.teams) {
@@ -1035,9 +1165,9 @@ export default function GroupDetailScreen() {
       if (tIdx !== -1) {
         const teamToUpdate = { ...newTeams.teams[tIdx] };
         teamToUpdate.players = teamToUpdate.players.map((p: any) =>
-          p.id === showPlayerEditor.id ? { ...p, role: tempRole, strength: tempStrength } : p
+          p.id === playerId ? { ...p, role: tempRole, strength: tempStrength } : p
         );
-        teamToUpdate.total_strength = Number(teamToUpdate.players.reduce((acc: number, p: any) => acc + p.strength, 0).toFixed(1));
+        teamToUpdate.total_strength = Number(teamToUpdate.players.reduce((acc: number, p: any) => acc + (p.id === playerId ? tempStrength : (tempPlayerOverrides[p.id]?.strength ?? p.strength)), 0).toFixed(1));
         newTeams.teams = [...newTeams.teams];
         newTeams.teams[tIdx] = teamToUpdate;
       }
@@ -1048,18 +1178,26 @@ export default function GroupDetailScreen() {
 
   const handleResetPlayerTemp = () => {
     if (!showPlayerEditor || !teams) return;
+    const playerId = showPlayerEditor.id;
+
+    setTempPlayerOverrides(prev => {
+      const copy = { ...prev };
+      delete copy[playerId];
+      return copy;
+    });
+
     let player: Player | undefined;
     if (teams.teams) {
       const team = teams.teams.find((t: any) => t.key === showPlayerEditor.team);
-      player = team?.players.find((p: any) => p.id === showPlayerEditor.id);
+      player = team?.players.find((p: any) => p.id === playerId);
     } else {
       const teamKey = showPlayerEditor.team === 'a' ? 'team_a' : 'team_b';
-      player = teams[teamKey].find(p => p.id === showPlayerEditor.id);
+      player = teams[teamKey].find(p => p.id === playerId);
     }
 
     if (player) {
       // Troviamo il giocatore originale nei dati base per il reset vero
-      const original = players.find(p => p.id === player!.id);
+      const original = players.find(p => p.id === playerId);
       if (original) {
         setTempRole(original.role);
         setTempStrength(original.strength);
@@ -1213,52 +1351,192 @@ export default function GroupDetailScreen() {
     }
   };
 
-  const handlePickLogo = async (teamKey: string) => {
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ImagePicker.MediaTypeOptions.Images,
-      allowsEditing: true,
-      aspect: [1, 1],
-      quality: 0.5,
-      base64: true
-    });
+  const applyLogoToTeam = (base64Logo: string, teamKey: string) => {
+    if (showTeamDetails && teamKey === 'global') {
+      handleUpdateTeamGlobal(showTeamDetails.name, showTeamDetails.name, showTeamDetails.color, base64Logo);
+    } else if (showResultModal) {
+      if (teamKey === 'a') setEditMatchLogoA(base64Logo); else setEditMatchLogoB(base64Logo);
+    } else if (teams) {
+      const newTeams = { ...teams };
+      let targetTeamName = '';
+      let targetColor = '';
 
-    if (!result.canceled && result.assets[0].base64) {
-      const base64Logo = `data:image/jpeg;base64,${result.assets[0].base64}`;
+      if (teamKey === 'a') {
+        newTeams.team_a_logo = base64Logo;
+        targetTeamName = newTeams.team_a_name;
+        targetColor = newTeams.team_a_color;
+      } else if (teamKey === 'b') {
+        newTeams.team_b_logo = base64Logo;
+        targetTeamName = newTeams.team_b_name;
+        targetColor = newTeams.team_b_color;
+      }
 
-      if (showTeamDetails && teamKey === 'global') {
-        handleUpdateTeamGlobal(showTeamDetails.name, showTeamDetails.name, showTeamDetails.color, base64Logo);
-      } else if (showResultModal) {
-        if (teamKey === 'a') setEditMatchLogoA(base64Logo); else setEditMatchLogoB(base64Logo);
-      } else if (teams) {
-        const newTeams = { ...teams };
-        let targetTeamName = '';
-        let targetColor = '';
-
-        if (teamKey === 'a') {
-          newTeams.team_a_logo = base64Logo;
-          targetTeamName = newTeams.team_a_name;
-          targetColor = newTeams.team_a_color;
-        } else if (teamKey === 'b') {
-          newTeams.team_b_logo = base64Logo;
-          targetTeamName = newTeams.team_b_name;
-          targetColor = newTeams.team_b_color;
-        }
-
-        if (newTeams.teams) {
-          const tIdx = newTeams.teams.findIndex((t: any) => t.key === teamKey);
-          if (tIdx !== -1) {
-            newTeams.teams = [...newTeams.teams];
-            newTeams.teams[tIdx] = { ...newTeams.teams[tIdx], logo: base64Logo };
-            targetTeamName = newTeams.teams[tIdx].name;
-            targetColor = newTeams.teams[tIdx].color;
-          }
-        }
-        setTeams(newTeams);
-
-        if (group?.group_type === 'tournament' && targetTeamName) {
-           handleUpdateTeamGlobal(targetTeamName, targetTeamName, targetColor, base64Logo);
+      if (newTeams.teams) {
+        const tIdx = newTeams.teams.findIndex((t: any) => t.key === teamKey);
+        if (tIdx !== -1) {
+          newTeams.teams = [...newTeams.teams];
+          newTeams.teams[tIdx] = { ...newTeams.teams[tIdx], logo: base64Logo };
+          targetTeamName = newTeams.teams[tIdx].name;
+          targetColor = newTeams.teams[tIdx].color;
         }
       }
+      setTeams(newTeams);
+
+      if (group?.group_type === 'tournament' && targetTeamName) {
+        handleUpdateTeamGlobal(targetTeamName, targetTeamName, targetColor, base64Logo);
+      }
+    }
+  };
+
+  const compressWebImageDataUrl = (dataUrl: string, maxSize = 128, quality = 0.6): Promise<string> => {
+    return new Promise((resolve) => {
+      try {
+        const img = document.createElement('img');
+        img.onload = () => {
+          const scale = Math.min(1, maxSize / Math.max(img.width || 1, img.height || 1));
+          const width = Math.max(1, Math.round(img.width * scale));
+          const height = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return resolve(dataUrl);
+          ctx.drawImage(img, 0, 0, width, height);
+          const isPng = dataUrl.startsWith('data:image/png');
+          resolve(isPng ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', quality));
+        };
+        img.onerror = () => resolve(dataUrl);
+        img.src = dataUrl;
+      } catch {
+        resolve(dataUrl);
+      }
+    });
+  };
+
+  const pickImageFromGallery = async (teamKey: string) => {
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ImagePicker.MediaTypeOptions.Images,
+        allowsEditing: true,
+        aspect: [1, 1],
+        quality: 0.3,
+        base64: true
+      });
+
+      if (!result.canceled && result.assets && result.assets[0]) {
+        const asset = result.assets[0];
+        let base64Logo = '';
+        if (Platform.OS === 'web' && asset.uri) {
+          base64Logo = await compressWebImageDataUrl(asset.uri, 128, 0.6);
+        } else if (asset.base64) {
+          base64Logo = `data:image/jpeg;base64,${asset.base64}`;
+        } else if (asset.uri) {
+          base64Logo = asset.uri;
+        }
+        if (base64Logo) {
+          applyLogoToTeam(base64Logo, teamKey);
+        }
+      }
+    } catch (e: any) {
+      console.error('Image Picker Error:', e);
+      if (Platform.OS !== 'web') {
+        Alert.alert('Errore', 'Impossibile selezionare l\'immagine.');
+      }
+    }
+  };
+
+  const getTargetTeamInfoForAi = (teamKey: string) => {
+    let name = 'Squadra';
+    let color = 'Azzurra';
+    let logo: string | undefined;
+
+    if (showTeamDetails && teamKey === 'global') {
+      name = showTeamDetails.name;
+      color = showTeamDetails.color;
+      logo = showTeamDetails.logo;
+    } else if (showResultModal) {
+      name = teamKey === 'a' ? editMatchNameA : editMatchNameB;
+      color = teamKey === 'a' ? editMatchColorA : editMatchColorB;
+      logo = teamKey === 'a' ? editMatchLogoA : editMatchLogoB;
+    } else if (teams) {
+      const paired = getPairedTeamData();
+      const tFound = paired.find((t: any) => t.key === teamKey);
+      if (tFound) {
+        name = tFound.name;
+        color = tFound.color;
+        logo = tFound.logo;
+      } else if (teamKey === 'a') {
+        name = teams.team_a_name || 'Squadra A';
+        color = teams.team_a_color || 'Bianca';
+        logo = teams.team_a_logo;
+      } else if (teamKey === 'b') {
+        name = teams.team_b_name || 'Squadra B';
+        color = teams.team_b_color || 'Rossa';
+        logo = teams.team_b_logo;
+      }
+    }
+    return { name, color, logo };
+  };
+
+  const suggestAiPrompt = (teamKey: string) => {
+    const { name, color } = getTargetTeamInfoForAi(teamKey);
+    const templates = [
+      `Un leone ruggente stilizzato, stemma circolare per la squadra di calcio ${name}, colori maglia ${color}`,
+      `Un drago cyberpunk aggressivo, stemma di calcio circolare moderno per ${name}, colori ${color}`,
+      `Un'aquila reale con le ali spiegate e un pallone da calcio al centro, stemma per ${name}, toni ${color}`,
+      `Un lupo feroce circondato da fiamme, stemma per squadra di calcio ${name}, maglia ${color}`,
+      `Uno scudo calcistico futuristico con la lettera ${name.charAt(0) || 'S'} in evidenza e dettagli ${color}`,
+    ];
+    const picked = templates[Math.floor(Math.random() * templates.length)];
+    setAiPromptText(picked);
+  };
+
+  const openAiLogoModal = (teamKey: string) => {
+    setAiLogoTeamKey(teamKey);
+    setGeneratedAiLogoUri(null);
+    setAiLogoError(null);
+    suggestAiPrompt(teamKey);
+
+    const now = Date.now();
+    if (globalAiCooldownEnd > now) {
+      const remainingSecs = Math.ceil((globalAiCooldownEnd - now) / 1000);
+      setAiRegenCooldown(remainingSecs);
+    } else {
+      setAiRegenCooldown(0);
+    }
+
+    setShowAiLogoModal(true);
+  };
+
+  const handlePickLogo = (teamKey: string) => {
+    setLogoPickerTeamKey(teamKey);
+  };
+
+  const handleGenerateAiLogo = async () => {
+    if (!aiPromptText.trim()) {
+      const msg = 'Inserisci una descrizione per il logo che vuoi generare.';
+      setAiLogoError(msg);
+      if (Platform.OS !== 'web') Alert.alert('Testo Mancante', msg);
+      return;
+    }
+    setAiLogoError(null);
+    setGeneratingAiLogo(true);
+    try {
+      const base64Uri = await generateAiTeamLogo(aiPromptText.trim());
+      setGeneratedAiLogoUri(base64Uri);
+
+      const cdEnd = Date.now() + 45000;
+      setGlobalAiCooldownEnd(cdEnd);
+      setAiRegenCooldown(45);
+    } catch (e: any) {
+      console.error("AI Logo Error:", e);
+      const errMsg = e?.message || 'L\'AI gratuita consente 1 stemma ogni 45 secondi.';
+      setAiLogoError(errMsg);
+      if (Platform.OS !== 'web') {
+        Alert.alert('Attendi qualche secondo', errMsg);
+      }
+    } finally {
+      setGeneratingAiLogo(false);
     }
   };
 
@@ -1297,7 +1575,7 @@ export default function GroupDetailScreen() {
   };
 
 
-  const handleOpenResultModal = (matchToEdit?: Match) => {
+  const handleOpenResultModal = (matchToEdit?: Match, matchIdx = 0) => {
     const openModal = () => {
       if (matchToEdit) {
         setEditingMatchId(matchToEdit.id);
@@ -1323,12 +1601,17 @@ export default function GroupDetailScreen() {
         setEditMatchLogoA(infoA.logo);
         setEditMatchLogoB(infoB.logo);
 
-        // Inizializzazione Roster per Modifica Chirurgica
-        const pA = (matchToEdit.team_a_players || []).map(pid => players.find(p => p.id === pid)).filter(p => !!p) as Player[];
-        const pB = (matchToEdit.team_b_players || []).map(pid => players.find(p => p.id === pid)).filter(p => !!p) as Player[];
+        // Inizializzazione Roster per Modifica Chirurgica (con risoluzione automatica per fase eliminatoria)
+        const pA = getResolvedTeamPlayers(matchToEdit, 'a');
+        const pB = getResolvedTeamPlayers(matchToEdit, 'b');
         setEditRosterA(pA);
         setEditRosterB(pB);
       } else {
+        const paired = getPairedTeamData();
+        const teamA = paired[matchIdx * 2] || { name: 'Squadra A', color: 'Bianca', players: [], logo: undefined };
+        const teamB = paired[matchIdx * 2 + 1] || { name: 'Squadra B', color: 'Rossa', players: [], logo: undefined };
+
+        setMultiMatchModalIndex(matchIdx);
         setEditingMatchId(null);
         setScoreA('0');
         setScoreB('0');
@@ -1338,33 +1621,104 @@ export default function GroupDetailScreen() {
         setTeamBOwnGoals(0);
         setPenaltiesA('0');
         setPenaltiesB('0');
-        setEditMatchNameA(teams?.team_a_name || 'Squadra A');
-        setEditMatchNameB(teams?.team_b_name || 'Squadra B');
-        setEditMatchColorA(teams?.team_a_color || 'Bianca');
-        setEditMatchColorB(teams?.team_b_color || 'Rossa');
-        setEditRosterA(teams?.team_a || []);
-        setEditRosterB(teams?.team_b || []);
+        setEditMatchNameA(teamA.name);
+        setEditMatchNameB(teamB.name);
+        setEditMatchColorA(teamA.color);
+        setEditMatchColorB(teamB.color);
+        setEditMatchLogoA(teamA.logo);
+        setEditMatchLogoB(teamB.logo);
+        setEditRosterA(teamA.players || []);
+        setEditRosterB(teamB.players || []);
+
+        const desc = multiMatchDescriptions[matchIdx] || (matchDescription ? `${matchDescription} - Sfida ${matchIdx + 1}` : `Sfida ${matchIdx + 1}`);
+        setMatchDescription(desc);
       }
       setShowResultModal(true);
     };
 
     if (!matchToEdit && teams) {
-      const countA = teams.team_a.length;
-      const countB = teams.team_b.length;
-      if (countA !== countB) {
-        Alert.alert(
-          'Squadre Sbilanciate',
-          `Le squadre hanno un numero differente di giocatori (${countA} vs ${countB}). Vuoi procedere con la registrazione?`,
-          [
-            { text: 'Annulla', style: 'cancel' },
-            { text: 'Procedi', onPress: openModal }
-          ]
-        );
-        return;
+      const paired = getPairedTeamData();
+      const teamA = paired[matchIdx * 2];
+      const teamB = paired[matchIdx * 2 + 1];
+      if (teamA && teamB) {
+        const countA = teamA.players?.length || 0;
+        const countB = teamB.players?.length || 0;
+        if (countA !== countB) {
+          Alert.alert(
+            'Squadre Sbilanciate',
+            `Le squadre hanno un numero differente di giocatori (${countA} vs ${countB}). Vuoi procedere con la registrazione?`,
+            [
+              { text: 'Annulla', style: 'cancel' },
+              { text: 'Procedi', onPress: openModal }
+            ]
+          );
+          return;
+        }
       }
     }
 
     openModal();
+  };
+
+  const handleScheduleAllMultiMatches = async () => {
+    if (!groupId || !teams) return;
+    try {
+      setGenerating(true);
+      const paired = getPairedTeamData();
+      const numMatches = Math.floor(paired.length / 2);
+
+      for (let k = 0; k < numMatches; k++) {
+        const tA = paired[k * 2];
+        const tB = paired[k * 2 + 1];
+        const desc = multiMatchDescriptions[k] || (matchDescription ? `${matchDescription} - Sfida ${k + 1}` : `Sfida ${k + 1}`);
+
+        const overrides: Record<string, { role?: string; strength?: number }> = {};
+        [...(tA.players || []), ...(tB.players || [])].forEach((p: any) => {
+          overrides[p.id] = { role: p.role, strength: p.strength };
+        });
+
+        const mDate = new Date(matchDate.getTime() + k * 3600000);
+
+        const matchData: Match = {
+          id: '',
+          group_id: groupId,
+          date: mDate.toISOString(),
+          team_a_players: (tA.players || []).map((p: any) => p.id),
+          team_b_players: (tB.players || []).map((p: any) => p.id),
+          team_a_score: 0,
+          team_b_score: 0,
+          team_a_name: tA.name,
+          team_b_name: tB.name,
+          team_a_color: tA.color,
+          team_b_color: tB.color,
+          team_a_logo: tA.logo,
+          team_b_logo: tB.logo,
+          goals: {},
+          assists: {},
+          team_a_own_goals: 0,
+          team_b_own_goals: 0,
+          team_a_penalties: 0,
+          team_b_penalties: 0,
+          match_phase: 'group',
+          description: desc,
+          location: matchLocation || undefined,
+          status: 'scheduled',
+          player_overrides: overrides
+        };
+
+        await saveMatchResult(matchData);
+      }
+
+      setHasUnsyncedChanges(true);
+      setTeams(null);
+      setTempPlayerOverrides({});
+      Alert.alert('Successo', `${numMatches} sfide programmate con successo! Le trovi nei Risultati.`);
+      loadData();
+    } catch (e: any) {
+      Alert.alert('Errore', `Impossibile programmare le sfide: ${e.message || 'Errore sconosciuto'}`);
+    } finally {
+      setGenerating(false);
+    }
   };
 
   const updateMatchStat = (playerId: string, type: 'goals' | 'assists', delta: number, teamKey?: 'a' | 'b') => {
@@ -1460,16 +1814,25 @@ export default function GroupDetailScreen() {
         player_overrides: overrides
       };
 
-
       await saveMatchResult(matchData);
       setHasUnsyncedChanges(true);
-      setShowResultModal(false);
-      setTeams(null);
-      // Rimosso setActiveTab('matches') per evitare il salto di scheda automatico
-      loadData();
+
+      const paired = getPairedTeamData();
+      const totalMultiMatches = Math.floor(paired.length / 2);
+
+      if (!editingMatchId && teams && paired.length > 2 && group?.group_type !== 'tournament' && multiMatchModalIndex < totalMultiMatches - 1) {
+        const nextIdx = multiMatchModalIndex + 1;
+        handleOpenResultModal(undefined, nextIdx);
+      } else {
+        setShowResultModal(false);
+        setTeams(null);
+        setTempPlayerOverrides({});
+        setMultiMatchModalIndex(0);
+        loadData();
+      }
     } catch (e: any) {
       console.error("Save Match Error:", e);
-      Alert.alert('Errore', `Salvataggio fallito: ${e.message || 'Errore sconosciuto'}`);
+      Alert.alert('Errore', `Impossibile salvare la partita: ${e.message || 'Errore sconosciuto'}`);
     }
   };
 
@@ -1586,8 +1949,8 @@ export default function GroupDetailScreen() {
     if (!groupId || !group) return;
 
     let payload = { ...updates };
-    if (updates.use_dynamic_form === true && !group.dynamic_form_enabled_at) {
-      payload.dynamic_form_enabled_at = new Date().toISOString();
+    if (updates.use_dynamic_form === true && !updates.dynamic_form_enabled_at) {
+      payload.dynamic_form_enabled_at = group.dynamic_form_enabled_at || new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
     } else if (updates.use_dynamic_form === false) {
       payload.dynamic_form_enabled_at = undefined;
     }
@@ -1602,13 +1965,11 @@ export default function GroupDetailScreen() {
       setGroup(savedGroup);
       setHasUnsyncedChanges(true);
 
-      // Gestione asincrona del ripristino o salvataggio forza iniziale dei giocatori
+      // Gestione asincrona del ripristino o salvataggio dello stato dei giocatori
       if (updates.use_dynamic_form === false) {
         const restored = players.map(p => ({
           ...p,
-          strength: p.initial_strength !== undefined ? p.initial_strength : p.strength,
           form_trend: 'neutral' as 'neutral',
-          last_spider_score: undefined,
         }));
         setPlayers(restored);
         await AsyncStorage.setItem(`players_${groupId}`, JSON.stringify(restored));
@@ -1616,12 +1977,17 @@ export default function GroupDetailScreen() {
           savePlayer(p).catch(console.error);
         }
       } else if (updates.use_dynamic_form === true) {
-        const prepared = players.map(p => ({
-          ...p,
-          initial_strength: p.initial_strength !== undefined ? p.initial_strength : p.strength,
-          activation_spider_score: spiderScoresMap[p.id] || (p.initial_strength !== undefined ? p.initial_strength : p.strength),
-          form_trend: 'neutral' as 'neutral',
-        }));
+        const prepared = players.map(p => {
+          // All'attivazione scatta la "fotografia" dello Spider attuale e imposta il trend a neutro per tutti
+          const actSpider = (spiderScoresMap[p.id] !== undefined && spiderScoresMap[p.id] > 0)
+            ? spiderScoresMap[p.id]
+            : p.strength;
+          return {
+            ...p,
+            activation_spider_score: actSpider,
+            form_trend: 'neutral' as 'neutral',
+          };
+        });
         setPlayers(prepared);
         await AsyncStorage.setItem(`players_${groupId}`, JSON.stringify(prepared));
         for (const p of prepared) {
@@ -1852,6 +2218,22 @@ export default function GroupDetailScreen() {
     }
   };
 
+  const handleSharePodium = async () => {
+    setSharingPodium(true);
+    if (Platform.OS !== 'web') {
+      setTimeout(async () => {
+        try {
+          if (podiumViewShotRef.current) {
+            const uri = await (podiumViewShotRef.current as any).capture();
+            await Sharing.shareAsync(uri);
+          }
+        } catch (e) {
+          Alert.alert('Errore', 'Impossibile condividere l\'immagine della graduatoria');
+        }
+      }, 500);
+    }
+  };
+
   const handleShareMatchesList = async () => {
     setSharingMatchesList(true);
     if (Platform.OS !== 'web') {
@@ -1918,48 +2300,106 @@ export default function GroupDetailScreen() {
     }
   };
 
-  const renderRoleFilter = (current: string | null, setter: (r: string | null) => void) => (
-    <View style={{ flexDirection: 'row', paddingHorizontal: 0, marginBottom: 8 }}>
-      <View style={{ flexDirection: 'row', flex: 1, borderRadius: 12, overflow: 'hidden', borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
-        {['Preferiti', 'Portiere', 'Difensore', 'Mediana', 'Attaccante'].map((r, i) => {
-          const active = current === r;
-          return (
-            <TouchableOpacity
-              key={r}
-              onPress={() => setter(active ? null : r)}
-              style={{
-                flex: 1,
-                height: 42,
-                backgroundColor: active ? ROLE_COLORS[r] : (isDarkMode ? '#2C2C2E' : '#FFFFFF'),
-                alignItems: 'center',
-                justifyContent: 'center',
-                borderLeftWidth: i === 0 ? 0 : 1,
-                borderLeftColor: isDarkMode ? '#3A3A3C' : '#E5E5EA',
-              }}
-            >
-              {r === 'Preferiti' ? (
-                <Ionicons name={active ? "heart" : "heart-outline"} size={16} color={active ? '#FFF' : '#FF2D55'} />
-              ) : (
-                <Text
-                  style={{
-                    color: active ? '#FFF' : (isDarkMode ? '#AEAEB2' : '#8E8E93'),
-                    fontSize: 8.2,
-                    fontWeight: '900',
-                    textAlign: 'center'
-                  }}
-                  numberOfLines={1}
-                >
-                  {r.toUpperCase()}
-                </Text>
-              )}
-            </TouchableOpacity>
-          );
-        })}
+  const renderRoleFilter = (current: string | null, setter: (r: string | null) => void) => {
+    const visiblePlayers = players.filter(p => group?.show_hidden_players || !p.is_hidden);
+
+    const getRoleCount = (r: string) => {
+      if (r === 'Preferiti') return visiblePlayers.filter(p => favoriteIds.has(p.id)).length;
+      return visiblePlayers.filter(p => p.role === r).length;
+    };
+
+    return (
+      <View style={{ flexDirection: 'row', paddingHorizontal: 0, marginBottom: 8 }}>
+        <View style={{ flexDirection: 'row', flex: 1, borderRadius: 12, overflow: 'hidden', borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
+          {['Preferiti', 'Portiere', 'Difensore', 'Mediana', 'Attaccante'].map((r, i) => {
+            const active = current === r;
+            const count = getRoleCount(r);
+            return (
+              <TouchableOpacity
+                key={r}
+                onPress={() => setter(active ? null : r)}
+                style={{
+                  flex: 1,
+                  height: 44,
+                  backgroundColor: active ? ROLE_COLORS[r] : (isDarkMode ? '#2C2C2E' : '#FFFFFF'),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  borderLeftWidth: i === 0 ? 0 : 1,
+                  borderLeftColor: isDarkMode ? '#3A3A3C' : '#E5E5EA',
+                  paddingVertical: 2
+                }}
+              >
+                {r === 'Preferiti' ? (
+                  <View style={{ alignItems: 'center' }}>
+                    <Ionicons name={active ? "heart" : "heart-outline"} size={14} color={active ? '#FFF' : '#FF2D55'} />
+                    <Text style={{ fontSize: 8.5, fontWeight: '900', color: active ? '#FFF' : '#FF2D55', marginTop: 1 }}>{count}</Text>
+                  </View>
+                ) : (
+                  <View style={{ alignItems: 'center' }}>
+                    <Text
+                      style={{
+                        color: active ? '#FFF' : (isDarkMode ? '#AEAEB2' : '#8E8E93'),
+                        fontSize: 8,
+                        fontWeight: '900',
+                        textAlign: 'center'
+                      }}
+                      numberOfLines={1}
+                    >
+                      {r.toUpperCase()}
+                    </Text>
+                    <Text style={{ fontSize: 8.5, fontWeight: '900', color: active ? 'rgba(255,255,255,0.9)' : (isDarkMode ? '#7C7C80' : '#8E8E93'), marginTop: 1 }}>
+                      {count}
+                    </Text>
+                  </View>
+                )}
+              </TouchableOpacity>
+            );
+          })}
+        </View>
       </View>
-    </View>
-  );
+    );
+  };
 
   const getJerseyHex = (color: string) => JERSEY_COLORS.find(c => c.value === color)?.hex || '#FFFFFF';
+  const getPairedTeamData = () => {
+    const raw = teams?.teams || [
+      { name: teams?.team_a_name || 'Squadra A', color: teams?.team_a_color || 'Bianca', players: teams?.team_a || [], total_strength: teams?.team_a_total_strength || 0, avg_age: teams?.team_a_avg_age || 0, key: 'a', logo: teams?.team_a_logo },
+      { name: teams?.team_b_name || 'Squadra B', color: teams?.team_b_color || 'Rossa', players: teams?.team_b || [], total_strength: teams?.team_b_total_strength || 0, avg_age: teams?.team_b_avg_age || 0, key: 'b', logo: teams?.team_b_logo }
+    ];
+
+    if (raw.length <= 2 || group?.group_type === 'tournament') return raw;
+
+    if (raw.length === 4) {
+      if (pairingVariantIndex === 1) return [raw[0], raw[2], raw[1], raw[3]];
+      if (pairingVariantIndex === 2) return [raw[0], raw[3], raw[1], raw[2]];
+    }
+    return raw;
+  };
+  const getPlayerEffStrength = (p: Player) => {
+    // 1. Se c'è una modifica temporanea registrata nel menu genera, ha la priorità assoluta!
+    if (tempPlayerOverrides[p.id]?.strength !== undefined) {
+      return tempPlayerOverrides[p.id].strength!;
+    }
+    const originalP = players.find(op => op.id === p.id) || p;
+    const isManualStrChange = p.strength !== undefined && originalP.strength !== undefined && p.strength !== originalP.strength;
+
+    if (isManualStrChange) {
+      return p.strength;
+    }
+
+    const baseStr = Number(originalP.strength) || 5;
+    let effVal = baseStr;
+    const useSpider = group?.group_type !== 'tournament' && group?.use_spider_for_teams === true;
+    const isDynamic = group?.use_dynamic_form === true;
+
+    if (useSpider && spiderScoresMap[p.id] !== undefined && spiderScoresMap[p.id] > 0) {
+      effVal = spiderScoresMap[p.id];
+    } else if (isDynamic) {
+      if (originalP.form_trend === 'up') effVal = Math.min(10.0, Number((baseStr + 0.5).toFixed(1)));
+      else if (originalP.form_trend === 'down') effVal = Math.max(1.0, Number((baseStr - 0.5).toFixed(1)));
+    }
+    return effVal;
+  };
   const getJerseyTextColor = (color: string) => {
     const lightColors = ['Bianca', 'Gialla', 'Azzurra', 'Arancione'];
     return lightColors.includes(color) ? '#1C1C1E' : '#FFFFFF';
@@ -1983,39 +2423,104 @@ export default function GroupDetailScreen() {
         return isGroupPhase && Number(mGroup) === i;
       });
       gironeMatches.forEach(m => {
-        if (!teamStatsMap[m.team_a_name]) teamStatsMap[m.team_a_name] = { name: m.team_a_name, points: 0, g_for: 0, g_against: 0, color: m.team_a_color, logo: m.team_a_logo, players: m.team_a_players };
+        if (!teamStatsMap[m.team_a_name]) teamStatsMap[m.team_a_name] = { name: m.team_a_name, points: 0, g_for: 0, g_against: 0, color: m.team_a_color, logo: m.team_a_logo, players: m.team_a_players || [] };
         else if (!teamStatsMap[m.team_a_name].logo && m.team_a_logo) teamStatsMap[m.team_a_name].logo = m.team_a_logo;
 
-        if (!teamStatsMap[m.team_b_name]) teamStatsMap[m.team_b_name] = { name: m.team_b_name, points: 0, g_for: 0, g_against: 0, color: m.team_b_color, logo: m.team_b_logo, players: m.team_b_players };
+        if (!teamStatsMap[m.team_b_name]) teamStatsMap[m.team_b_name] = { name: m.team_b_name, points: 0, g_for: 0, g_against: 0, color: m.team_b_color, logo: m.team_b_logo, players: m.team_b_players || [] };
         else if (!teamStatsMap[m.team_b_name].logo && m.team_b_logo) teamStatsMap[m.team_b_name].logo = m.team_b_logo;
+
+        if (m.team_a_players && m.team_a_players.length > (teamStatsMap[m.team_a_name].players?.length || 0)) {
+          teamStatsMap[m.team_a_name].players = m.team_a_players;
+        }
+        if (m.team_b_players && m.team_b_players.length > (teamStatsMap[m.team_b_name].players?.length || 0)) {
+          teamStatsMap[m.team_b_name].players = m.team_b_players;
+        }
       });
-      gironeMatches.filter(m => m.status === 'played' || m.status === undefined).forEach(m => {
+      gironeMatches.filter(m => m.status === 'played').forEach(m => {
         const statsA = teamStatsMap[m.team_a_name];
         const statsB = teamStatsMap[m.team_b_name];
-        statsA.g_for += (m.team_a_score || 0); statsA.g_against += (m.team_b_score || 0);
-        statsB.g_for += (m.team_b_score || 0); statsB.g_against += (m.team_a_score || 0);
-        if (m.team_a_score > m.team_b_score) statsA.points += (group?.points_win ?? 3);
-        else if (m.team_b_score > m.team_a_score) statsB.points += (group?.points_win ?? 3);
-        else { statsA.points += (group?.points_draw ?? 1); statsB.points += (group?.points_draw ?? 1); }
+        if (statsA && statsB) {
+          statsA.g_for += (m.team_a_score || 0); statsA.g_against += (m.team_b_score || 0);
+          statsB.g_for += (m.team_b_score || 0); statsB.g_against += (m.team_a_score || 0);
+          if (m.team_a_score > m.team_b_score) statsA.points += (group?.points_win ?? 3);
+          else if (m.team_b_score > m.team_a_score) statsB.points += (group?.points_win ?? 3);
+          else { statsA.points += (group?.points_draw ?? 1); statsB.points += (group?.points_draw ?? 1); }
+        }
       });
       rankings[i] = Object.values(teamStatsMap).sort((a, b) => b.points - a.points || (b.g_for - b.g_against) - (a.g_for - a.g_against));
     }
     return rankings;
   };
 
-  const getTeamPlayersByName = (teamName: string) => {
+  const getTeamPlayersByName = (teamName: string): Player[] => {
     if (!teamName) return [];
-    // 1. Cerchiamo prima in tutti i match del girone
-    const groupMatches = matches.filter(m => !m.match_phase || m.match_phase === 'group');
+    const norm = teamName.trim().toLowerCase();
 
-    // Cerchiamo l'ultima partita giocata (o programmata) di questa squadra nel girone
-    const teamMatch = [...groupMatches]
-      .filter(m => m.team_a_name === teamName || m.team_b_name === teamName)
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())[0];
+    const matchWithPlayers = [...matches]
+      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+      .find(m => {
+        const normA = (m.team_a_name || '').trim().toLowerCase();
+        const normB = (m.team_b_name || '').trim().toLowerCase();
+        if (normA === norm && m.team_a_players && m.team_a_players.length > 0) return true;
+        if (normB === norm && m.team_b_players && m.team_b_players.length > 0) return true;
+        return false;
+      });
 
-    if (!teamMatch) return [];
-    const pids = teamMatch.team_a_name === teamName ? teamMatch.team_a_players : teamMatch.team_b_players;
+    if (!matchWithPlayers) return [];
+    const isA = (matchWithPlayers.team_a_name || '').trim().toLowerCase() === norm;
+    const pids = isA ? matchWithPlayers.team_a_players : matchWithPlayers.team_b_players;
     return (pids || []).map(pid => players.find(p => p.id === pid)).filter(p => !!p) as Player[];
+  };
+
+  const getResolvedTeamPlayers = (m: Match, side: 'a' | 'b'): Player[] => {
+    const isKnockout = m.match_phase && m.match_phase !== 'group';
+    const placeholder = side === 'a' ? m.team_a_placeholder : m.team_b_placeholder;
+    const existingPids = side === 'a' ? m.team_a_players : m.team_b_players;
+
+    if (m.status === 'played' && existingPids && existingPids.length > 0) {
+      const existingPlayers = existingPids.map(pid => players.find(p => p.id === pid)).filter(p => !!p) as Player[];
+      if (existingPlayers.length > 0) return existingPlayers;
+    }
+
+    if (isKnockout && placeholder) {
+      if (placeholder.toUpperCase().startsWith('W-I')) {
+        const refIdx = parseInt(placeholder.substring(3));
+        const knockoutMatches = matches
+          .filter(x => x.match_phase && x.match_phase !== 'group')
+          .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+
+        const refMatch = matches.find(x => x.knockout_index === refIdx) ||
+                         matches.find(x =>
+                            x.description?.toLowerCase().includes(`incontro ${refIdx}`) ||
+                            x.description?.toLowerCase().includes(`inc. ${refIdx}`)
+                         ) ||
+                         knockoutMatches[refIdx - 1];
+
+        if (refMatch && refMatch.status === 'played') {
+          const scoreA = Number(refMatch.team_a_score || 0);
+          const scoreB = Number(refMatch.team_b_score || 0);
+          const penA = Number(refMatch.team_a_penalties || 0);
+          const penB = Number(refMatch.team_b_penalties || 0);
+          const aWins = scoreA > scoreB || (scoreA === scoreB && penA > penB);
+
+          const winningPlayers = getResolvedTeamPlayers(refMatch, aWins ? 'a' : 'b');
+          if (winningPlayers.length > 0) return winningPlayers;
+        }
+      }
+
+      const resolvedInfo = getResolvedTeamInfo(m, side);
+      if (resolvedInfo.name && !resolvedInfo.name.toLowerCase().startsWith('vincitore') && !resolvedInfo.name.toLowerCase().startsWith('squadra')) {
+        const teamPlayers = getTeamPlayersByName(resolvedInfo.name);
+        if (teamPlayers.length > 0) return teamPlayers;
+      }
+    }
+
+    if (existingPids && existingPids.length > 0) {
+      const existingPlayers = existingPids.map(pid => players.find(p => p.id === pid)).filter(p => !!p) as Player[];
+      if (existingPlayers.length > 0) return existingPlayers;
+    }
+
+    return [];
   };
 
   const dynamicStyles = {
@@ -2073,31 +2578,7 @@ export default function GroupDetailScreen() {
     if (editingMatchId) {
       const m = matches.find(x => x.id === editingMatchId);
       if (!m) return [];
-
-      const isTournament = group?.group_type === 'tournament';
-      const isKnockout = m.match_phase && m.match_phase !== 'group';
-
-      let pids = m.team_a_players || [];
-
-      // Se è un torneo e siamo in fase eliminatoria, proviamo a recuperare i giocatori originali dal girone
-      // basandoci sul nome risolto della squadra, per garantire coerenza
-      if (isTournament && isKnockout) {
-        const resolvedName = getDisplayName(m, 'a');
-        const originalPlayers = getTeamPlayersByName(resolvedName);
-        if (originalPlayers.length > 0) return originalPlayers;
-      }
-
-      if (m.team_a_placeholder?.startsWith('W-I') && pids.length === 0) {
-        const refIdx = m.team_a_placeholder.substring(3);
-        const refMatch = matches.find(x => x.knockout_index === parseInt(refIdx));
-        if (refMatch && refMatch.status === 'played') {
-          if (refMatch.team_a_score > refMatch.team_b_score) pids = refMatch.team_a_players;
-          else if (refMatch.team_b_score > refMatch.team_a_score) pids = refMatch.team_b_players;
-          else if ((refMatch.team_a_penalties || 0) > (refMatch.team_b_penalties || 0)) pids = refMatch.team_a_players;
-          else pids = refMatch.team_b_players;
-        }
-      }
-      return (pids || []).map(pid => players.find(p => p.id === pid)).filter(p => !!p) as Player[];
+      return getResolvedTeamPlayers(m, 'a');
     }
     if (!teams) return [];
     return teams.team_a || [];
@@ -2107,29 +2588,7 @@ export default function GroupDetailScreen() {
     if (editingMatchId) {
       const m = matches.find(x => x.id === editingMatchId);
       if (!m) return [];
-
-      const isTournament = group?.group_type === 'tournament';
-      const isKnockout = m.match_phase && m.match_phase !== 'group';
-
-      let pids = m.team_b_players || [];
-
-      if (isTournament && isKnockout) {
-        const resolvedName = getDisplayName(m, 'b');
-        const originalPlayers = getTeamPlayersByName(resolvedName);
-        if (originalPlayers.length > 0) return originalPlayers;
-      }
-
-      if (m.team_b_placeholder?.startsWith('W-I') && pids.length === 0) {
-        const refIdx = m.team_b_placeholder.substring(3);
-        const refMatch = matches.find(x => x.knockout_index === parseInt(refIdx));
-        if (refMatch && refMatch.status === 'played') {
-          if (refMatch.team_a_score > refMatch.team_b_score) pids = refMatch.team_a_players;
-          else if (refMatch.team_b_score > refMatch.team_a_score) pids = refMatch.team_b_players;
-          else if ((refMatch.team_a_penalties || 0) > (refMatch.team_b_penalties || 0)) pids = refMatch.team_a_players;
-          else pids = refMatch.team_b_players;
-        }
-      }
-      return (pids || []).map(pid => players.find(p => p.id === pid)).filter(p => !!p) as Player[];
+      return getResolvedTeamPlayers(m, 'b');
     }
     if (!teams) return [];
     return teams.team_b || [];
@@ -2701,6 +3160,7 @@ export default function GroupDetailScreen() {
       { id: 'lost', key: 'lost' },
       { id: 'drawn', key: 'drawn' },
       { id: 'spider', key: 'spider' },
+      { id: 'mda', key: 'avg_opponent_strength' },
     ];
 
     const activeSortId = group?.group_type === 'tournament' && sortBy === 'points' ? 'goals' : sortBy;
@@ -2733,6 +3193,7 @@ export default function GroupDetailScreen() {
       if (activeSortId === 'mg') { valA = a.individual_goals / (a.career_divisor || 1); valB = b.individual_goals / (b.career_divisor || 1); }
       if (activeSortId === 'ma') { valA = a.individual_assists / (a.career_divisor || 1); valB = b.individual_assists / (b.career_divisor || 1); }
       if (activeSortId === 'ms') { valA = a.goals_suffered / (a.career_divisor || 1); valB = b.goals_suffered / (b.career_divisor || 1); }
+      if (activeSortId === 'mda') { valA = a.avg_opponent_strength || 0; valB = b.avg_opponent_strength || 0; }
       if (activeSortId === 'spider') { valA = spiderScoresMap[a.player_id] || 0; valB = spiderScoresMap[b.player_id] || 0; }
 
       // Ordinamento Crescente per Sconfitte (P) e Media Subiti (MS)
@@ -2863,45 +3324,42 @@ export default function GroupDetailScreen() {
     return map;
   }, [standings, group]);
 
-  // Evoluzione Dinamica Forza (Stato di Forma Virtuale e Pulito)
+  // Evoluzione Dinamica Forza (Stato di Forma Virtuale e Slegato dalla Forza Base)
   useEffect(() => {
     if (!group?.use_dynamic_form || group.group_type === 'tournament' || standings.length === 0 || players.length === 0) return;
 
     let updatedAny = false;
-    const now = new Date();
+    const enabledAt = group.dynamic_form_enabled_at ? new Date(group.dynamic_form_enabled_at) : null;
 
     const updatedPlayers = players.map(p => {
-      const pStats = standings.find(s => s.player_id === p.id);
-      if (!pStats) return p;
-
       // La forza base del giocatore non viene MAI modificata
-      const baseStrength = p.initial_strength !== undefined && p.initial_strength !== null ? p.initial_strength : p.strength;
-      const baselineSpider = p.activation_spider_score !== undefined && p.activation_spider_score !== null ? p.activation_spider_score : baseStrength;
+      const baseStrength = Number(p.strength) || 5;
 
-      // Partite giocate dal giocatore
+      // Partite giocate dal giocatore (includendo sia status 'played' che undefined)
       const playerMatches = matches.filter(m =>
-        m.status === 'played' &&
-        (m.team_a_players.map(id => String(id).trim()).includes(p.id) ||
-         m.team_b_players.map(id => String(id).trim()).includes(p.id))
+        (m.status === 'played' || m.status === undefined) &&
+        (m.team_a_players.map(id => String(id).trim()).includes(String(p.id).trim()) ||
+         m.team_b_players.map(id => String(id).trim()).includes(String(p.id).trim()))
       );
 
-      // Partite giocate negli ultimi 30 giorni
-      const matchesInLastMonth = playerMatches.filter(m => {
+      // Partite giocate DOPO l'attivazione della forma dinamica (a partire dalla data selezionata)
+      const matchesAfterActivation = playerMatches.filter(m => {
+        if (!m.date) return false;
         const mDate = new Date(m.date);
-        const diffDays = (now.getTime() - mDate.getTime()) / (1000 * 60 * 60 * 24);
-        return diffDays <= 30;
+        if (isNaN(mDate.getTime())) return false;
+        return enabledAt ? mDate.getTime() >= (enabledAt.getTime() - 60000) : true;
       });
 
-      // Se inattivo da oltre 30 giorni, il trend torna neutro
-      const isInactive = playerMatches.length > 0 && matchesInLastMonth.length === 0;
+      // Per determinare un trend (in crescita o calo), il giocatore deve aver disputato almeno 3 nuove partite DOPO la data di attivazione
+      const isEligibleForTrend = matchesAfterActivation.length >= 3;
 
       let trend: 'up' | 'down' | 'neutral' = 'neutral';
       const currentSpider = spiderScoresMap[p.id] || 0;
 
-      if (!isInactive && currentSpider > 0) {
-        if (currentSpider >= baselineSpider + 0.3) {
+      if (isEligibleForTrend && currentSpider > 0) {
+        if (currentSpider >= baseStrength + 0.3) {
           trend = 'up';
-        } else if (currentSpider <= baselineSpider - 0.3) {
+        } else if (currentSpider <= baseStrength - 0.3) {
           trend = 'down';
         }
       }
@@ -2910,8 +3368,6 @@ export default function GroupDetailScreen() {
         updatedAny = true;
         const updatedPlayer = {
           ...p,
-          initial_strength: baseStrength,
-          activation_spider_score: baselineSpider,
           last_spider_score: currentSpider,
           form_trend: trend,
         };
@@ -2924,7 +3380,7 @@ export default function GroupDetailScreen() {
     if (updatedAny) {
       setPlayers(updatedPlayers);
     }
-  }, [group?.use_dynamic_form, standings, spiderScoresMap, matches]);
+  }, [group?.use_dynamic_form, group?.dynamic_form_enabled_at, standings, spiderScoresMap, matches]);
 
 
 
@@ -3007,6 +3463,7 @@ export default function GroupDetailScreen() {
       { id: 'lost', label: 'Perse', key: 'lost', short: 'P', color: '#FF3B30' },
       { id: 'drawn', label: 'Pari', key: 'drawn', short: 'X', color: '#FF9500' },
       { id: 'spider', label: 'Spider', key: 'spider', short: 'SPD', color: '#007AFF' },
+      { id: 'mda', label: 'M. Difficoltà', key: 'avg_opponent_strength', short: 'MDA', color: '#FF9500' },
     ];
 
     if (group?.group_type === 'tournament') {
@@ -3038,6 +3495,7 @@ export default function GroupDetailScreen() {
       { id: 'lost', short: 'P', color: '#FF3B30', getValue: (i: any) => i.lost, bold: false },
       { id: 'drawn', short: 'X', color: '#FF9500', getValue: (i: any) => i.drawn, bold: false },
       { id: 'spider', short: 'SPD', color: '#007AFF', getValue: (i: any) => spiderScoresMap[i.player_id] !== undefined ? spiderScoresMap[i.player_id] : '--', bold: true },
+      { id: 'mda', short: 'MDA', color: '#FF9500', getValue: (i: any) => (i.avg_opponent_strength || 0).toFixed(1), bold: false },
     ];
 
     if (group?.group_type === 'tournament') {
@@ -3069,28 +3527,38 @@ export default function GroupDetailScreen() {
       </View>
     );
 
-    const renderRowFixedPart = (item: any, index: number) => (
-      <TouchableOpacity key={item.player_id} style={[styles.pCard, dynamicStyles.card, { height: 38, paddingVertical: 0, borderRightWidth: 1, borderRightColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', justifyContent: 'center' }]} onPress={() => router.push(`/player/${item.player_id}?groupId=${groupId}`)}>
-        <View style={{ width: 135, flexDirection: 'row', alignItems: 'center' }}>
-          <View style={[styles.standingRank, { width: 25 }]}>
-            {index < 3 ? (
-              <View style={{ alignItems: 'center', justifyContent: 'center' }}>
-                <Ionicons name="ribbon" size={20} color={index === 0 ? '#FFD60A' : index === 1 ? '#C0C0C0' : '#CD7F32'} />
-                <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, justifyContent: 'center', alignItems: 'center' }}>
-                  <Text style={{ fontSize: 8, fontWeight: '900', color: '#000' }}>{index + 1}</Text>
+    const renderRowFixedPart = (item: any, index: number) => {
+      const p = players.find(x => String(x.id).trim() === String(item.player_id).trim());
+      const isDynamic = group?.use_dynamic_form === true;
+      const trend = p?.form_trend;
+
+      return (
+        <TouchableOpacity key={item.player_id} style={[styles.pCard, dynamicStyles.card, { height: 38, paddingVertical: 0, borderRightWidth: 1, borderRightColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', justifyContent: 'center' }]} onPress={() => router.push(`/player/${item.player_id}?groupId=${groupId}`)}>
+          <View style={{ width: 135, flexDirection: 'row', alignItems: 'center' }}>
+            <View style={[styles.standingRank, { width: 25 }]}>
+              {index < 3 ? (
+                <View style={{ alignItems: 'center', justifyContent: 'center' }}>
+                  <Ionicons name="ribbon" size={20} color={index === 0 ? '#FFD60A' : index === 1 ? '#C0C0C0' : '#CD7F32'} />
+                  <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, justifyContent: 'center', alignItems: 'center' }}>
+                    <Text style={{ fontSize: 8, fontWeight: '900', color: '#000' }}>{index + 1}</Text>
+                  </View>
                 </View>
-              </View>
-            ) : <Text style={[styles.rankText, dynamicStyles.text, { fontSize: 12 }]}>{index + 1}</Text>}
-          </View>
-          <Text style={[styles.pNickname, dynamicStyles.text, { fontSize: 12, flex: 1, marginLeft: 6 }]} numberOfLines={1}>{item.nickname}</Text>
-          {item.last_trend && (
-            <View style={[styles.trendCircleMini, { backgroundColor: item.last_trend === 'W' ? '#34C759' : item.last_trend === 'D' ? '#FF9500' : '#FF3B30', width: 16, height: 16, borderRadius: 8, marginLeft: 4 }]}>
-              <Ionicons name={item.last_trend === 'W' ? "arrow-up" : item.last_trend === 'L' ? "arrow-down" : "remove"} size={10} color="#FFF" />
+              ) : <Text style={[styles.rankText, dynamicStyles.text, { fontSize: 12 }]}>{index + 1}</Text>}
             </View>
-          )}
-        </View>
-      </TouchableOpacity>
-    );
+            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, marginLeft: 6, gap: 3 }}>
+              <Text style={[styles.pNickname, dynamicStyles.text, { fontSize: 12 }]} numberOfLines={1}>{item.nickname}</Text>
+              {isDynamic && trend === 'up' && <Text style={{ fontSize: 11 }}>🔥</Text>}
+              {isDynamic && trend === 'down' && <Text style={{ fontSize: 11 }}>❄️</Text>}
+            </View>
+            {item.last_trend && (
+              <View style={[styles.trendCircleMini, { backgroundColor: item.last_trend === 'W' ? '#34C759' : item.last_trend === 'D' ? '#FF9500' : '#FF3B30', width: 16, height: 16, borderRadius: 8, marginLeft: 4 }]}>
+                <Ionicons name={item.last_trend === 'W' ? "arrow-up" : item.last_trend === 'L' ? "arrow-down" : "remove"} size={10} color="#FFF" />
+              </View>
+            )}
+          </View>
+        </TouchableOpacity>
+      );
+    };
 
     const renderRowScrollablePart = (item: any, index: number) => (
       <TouchableOpacity key={item.player_id} style={[styles.pCard, dynamicStyles.card, { height: 38, paddingVertical: 0, justifyContent: 'center' }]} onPress={() => router.push(`/player/${item.player_id}?groupId=${groupId}`)}>
@@ -3173,6 +3641,77 @@ export default function GroupDetailScreen() {
               })()}
             </View>
           </ScrollView>
+
+          {/* Filtro Periodo Personalizzato (Date Inizio e Fine) */}
+          <Text style={[dynamicStyles.subText, { fontSize: 9, fontWeight: '800', textTransform: 'uppercase', marginTop: 6, marginBottom: 4, marginLeft: 4 }]}>
+            Filtra Periodo Partite:
+          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <TouchableOpacity
+              onPress={() => setShowStandingsStartDatePicker(true)}
+              style={{
+                paddingHorizontal: 10,
+                height: 28,
+                borderRadius: 8,
+                backgroundColor: standingsStartDate ? '#007AFF' : (isDarkMode ? '#2C2C2E' : '#FFFFFF'),
+                borderWidth: 1,
+                borderColor: standingsStartDate ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA'),
+                justifyContent: 'center',
+                alignItems: 'center'
+              }}
+            >
+              <Text style={{ fontSize: 9, fontWeight: '900', color: standingsStartDate ? '#FFF' : (isDarkMode ? '#AEAEB2' : '#8E8E93') }}>
+                📅 DA: {standingsStartDate ? standingsStartDate.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric' }) : 'QUALSIASI'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              onPress={() => setShowStandingsEndDatePicker(true)}
+              style={{
+                paddingHorizontal: 10,
+                height: 28,
+                borderRadius: 8,
+                backgroundColor: standingsEndDate ? '#007AFF' : (isDarkMode ? '#2C2C2E' : '#FFFFFF'),
+                borderWidth: 1,
+                borderColor: standingsEndDate ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA'),
+                justifyContent: 'center',
+                alignItems: 'center'
+              }}
+            >
+              <Text style={{ fontSize: 9, fontWeight: '900', color: standingsEndDate ? '#FFF' : (isDarkMode ? '#AEAEB2' : '#8E8E93') }}>
+                📅 A: {standingsEndDate ? standingsEndDate.toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric' }) : 'OGGI'}
+              </Text>
+            </TouchableOpacity>
+
+            {(standingsStartDate || standingsEndDate) && (
+              <TouchableOpacity
+                onPress={() => {
+                  setStandingsStartDate(null);
+                  setStandingsEndDate(null);
+                }}
+                style={{
+                  paddingHorizontal: 10,
+                  height: 28,
+                  borderRadius: 8,
+                  backgroundColor: '#FF3B30',
+                  justifyContent: 'center',
+                  alignItems: 'center'
+                }}
+              >
+                <Text style={{ fontSize: 9, fontWeight: '900', color: '#FFF' }}>
+                  ❌ RESET
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            {(standingsStartDate || standingsEndDate) && (
+              <View style={{ paddingHorizontal: 8, height: 28, borderRadius: 8, backgroundColor: isDarkMode ? '#2C2C2E' : '#E5E5EA', justifyContent: 'center' }}>
+                <Text style={{ fontSize: 9, fontWeight: '800', color: dynamicStyles.text.color }}>
+                  {filteredMatchesForStandings.length} {filteredMatchesForStandings.length === 1 ? 'Partita' : 'Partite'}
+                </Text>
+              </View>
+            )}
+          </View>
         </View>
 
         <ScrollView style={{ flex: 1 }} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); loadData(true); }} />}>
@@ -3216,10 +3755,12 @@ export default function GroupDetailScreen() {
 
   const renderMatches = () => {
     const isTournament = group?.group_type === 'tournament';
+    const maxGroups = group?.num_groups || 1;
+    const effectiveGirone = selectedGirone !== 0 && selectedGirone > maxGroups ? 1 : selectedGirone;
     let filteredMatches = matches.filter(m => m.team_a_name !== 'METADATA' && m.team_b_name !== 'METADATA');
 
     if (isTournament) {
-      if (selectedGirone === 0) {
+      if (effectiveGirone === 0) {
         // Fase Eliminatoria
         filteredMatches = filteredMatches.filter(m => m.match_phase && m.match_phase !== 'group');
       } else {
@@ -3227,7 +3768,7 @@ export default function GroupDetailScreen() {
         filteredMatches = filteredMatches.filter(m => {
           const isGroupPhase = !m.match_phase || m.match_phase === 'group';
           const mGroup = m.tournament_group || 1;
-          return isGroupPhase && Number(mGroup) === Number(selectedGirone);
+          return isGroupPhase && Number(mGroup) === Number(effectiveGirone);
         });
       }
     }
@@ -3239,11 +3780,11 @@ export default function GroupDetailScreen() {
         {isTournament && (
           <View style={{ paddingHorizontal: 16, marginBottom: 12, marginTop: 8, flexDirection: 'row', gap: 10 }}>
             <TouchableOpacity
-              style={[styles.gironeHeader, { backgroundColor: getGironeColor(selectedGirone), flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 15, paddingVertical: 12, borderRadius: 12 }]}
+              style={[styles.gironeHeader, { backgroundColor: getGironeColor(effectiveGirone), flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 15, paddingVertical: 12, borderRadius: 12 }]}
               onPress={() => setShowGironeSelector(true)}
             >
               <Text style={{ color: '#FFF', fontWeight: '900', fontSize: 16, letterSpacing: 1 }}>
-                {selectedGirone === 0 ? 'FASE ELIMINATORIA' : (group?.num_groups === 1 ? 'GIRONE UNICO' : `GIRONE ${selectedGirone}`)}
+                {effectiveGirone === 0 ? 'FASE ELIMINATORIA' : (maxGroups === 1 ? 'GIRONE UNICO' : `GIRONE ${effectiveGirone}`)}
               </Text>
               <Ionicons name="chevron-down" size={22} color="#FFF" />
             </TouchableOpacity>
@@ -3422,6 +3963,17 @@ export default function GroupDetailScreen() {
           )}
           contentContainerStyle={styles.listContent}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); loadData(true); }} />}
+          ListEmptyComponent={
+            <View style={{ alignItems: 'center', justifyContent: 'center', paddingTop: 60, paddingHorizontal: 30 }}>
+              <Ionicons name="calendar-outline" size={48} color={isDarkMode ? '#3A3A3C' : '#C7C7CC'} />
+              <Text style={[dynamicStyles.text, { fontSize: 16, fontWeight: '800', marginTop: 12, textAlign: 'center' }]}>
+                Nessuna partita programmata
+              </Text>
+              <Text style={[dynamicStyles.subText, { fontSize: 13, marginTop: 4, textAlign: 'center' }]}>
+                {isTournament ? 'Genera le squadre e conferma il girone dalla tab Genera per creare il calendario.' : 'Genera le squadre e registra o programma una partita.'}
+              </Text>
+            </View>
+          }
         />
       </View>
     );
@@ -3541,11 +4093,64 @@ export default function GroupDetailScreen() {
                 </View>
               )}
 
-              {teamData.map((t, i) => {
-                const teamHex = getJerseyHex(t.color);
+              {(() => {
+                const raw = teams?.teams || [
+                  { name: teams?.team_a_name || 'Squadra A', color: teams?.team_a_color || 'Bianca', players: teams?.team_a || [], total_strength: teams?.team_a_total_strength || 0, avg_age: teams?.team_a_avg_age || 0, key: 'a', logo: teams?.team_a_logo },
+                  { name: teams?.team_b_name || 'Squadra B', color: teams?.team_b_color || 'Rossa', players: teams?.team_b || [], total_strength: teams?.team_b_total_strength || 0, avg_age: teams?.team_b_avg_age || 0, key: 'b', logo: teams?.team_b_logo }
+                ];
+
+                let paired = raw;
+                if (raw.length === 4 && group?.group_type !== 'tournament') {
+                  if (pairingVariantIndex === 1) paired = [raw[0], raw[2], raw[1], raw[3]];
+                  else if (pairingVariantIndex === 2) paired = [raw[0], raw[3], raw[1], raw[2]];
+                }
+
                 return (
-                  <React.Fragment key={i}>
-                    <View style={[styles.teamCard, dynamicStyles.card, { borderLeftWidth: 0, borderWidth: sharing ? 2 : 0, borderColor: teamHex, padding: sharing ? 8 : 12, marginBottom: sharing ? 8 : 12, zIndex: 1 }]}>
+                  <>
+                    {raw.length > 2 && group?.group_type !== 'tournament' && !sharing && (
+                      <TouchableOpacity
+                        onPress={() => setPairingVariantIndex(prev => (prev + 1) % 3)}
+                        style={{
+                          backgroundColor: '#007AFF15',
+                          borderWidth: 1,
+                          borderColor: '#007AFF40',
+                          paddingVertical: 10,
+                          paddingHorizontal: 14,
+                          borderRadius: 12,
+                          marginBottom: 14,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: 8
+                        }}
+                      >
+                        <Ionicons name="swap-horizontal" size={18} color="#007AFF" />
+                        <Text style={{ fontSize: 13, fontWeight: '800', color: '#007AFF' }}>
+                          Inverti Accoppiamento Sfide (Variante {pairingVariantIndex + 1}/3)
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+
+                    {paired.map((t, i) => {
+                      const teamHex = getJerseyHex(t.color);
+                      const isDynamic = group?.use_dynamic_form === true;
+                      const teamTotalEffStr = Number(t.players.reduce((sum, p) => sum + getPlayerEffStrength(p), 0).toFixed(1));
+                      const teamAvgEffStr = (teamTotalEffStr / (t.players.length || 1)).toFixed(1);
+                      const isMultiMatch = paired.length > 2 && group?.group_type !== 'tournament';
+                      const isMatchStart = isMultiMatch && i % 2 === 0;
+                      const matchNum = Math.floor(i / 2) + 1;
+
+                      return (
+                        <React.Fragment key={i}>
+                          {isMatchStart && (
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginVertical: 8, paddingHorizontal: 4 }}>
+                              <View style={{ backgroundColor: '#007AFF', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8 }}>
+                                <Text style={{ color: '#FFF', fontSize: 11, fontWeight: '900' }}>SFIDA {matchNum}</Text>
+                              </View>
+                              <View style={{ flex: 1, height: 1, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }} />
+                            </View>
+                          )}
+                          <View style={[styles.teamCard, dynamicStyles.card, { borderLeftWidth: 0, borderWidth: sharing ? 2 : 0, borderColor: teamHex, padding: sharing ? 8 : 12, marginBottom: sharing ? 8 : 12, zIndex: 1 }]}>
                       <View style={[styles.teamHeader, { marginBottom: sharing ? 6 : 10 }]}>
                         <TouchableOpacity
                           onPress={() => {
@@ -3603,7 +4208,7 @@ export default function GroupDetailScreen() {
                           </View>
                           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
                             <Text style={[styles.teamStatsSub, { fontSize: 10 }]}>
-                              {t.avg_age} Età Media • {(t.total_strength / (t.players.length || 1)).toFixed(1)} {group?.use_spider_for_teams ? 'SPD Media' : 'FRZ Media'}
+                              {t.avg_age} Età Media • {teamAvgEffStr} {group?.use_spider_for_teams ? 'SPD Media' : (isDynamic ? 'FRZ EFF. Media' : 'FRZ Media')}
                             </Text>
                           </View>
                           {isAdminOrOwner && !sharing && (
@@ -3654,7 +4259,7 @@ export default function GroupDetailScreen() {
                                   color: teamHex.toUpperCase() === '#FFFFFF'
                                     ? (isDarkMode ? '#FFFFFF' : '#8E8E93')
                                     : teamHex
-                                }}>{t.total_strength}</Text>
+                                }}>{teamTotalEffStr}</Text>
                                 <Text style={{
                                   fontSize: 6,
                                   fontWeight: '800',
@@ -3662,26 +4267,44 @@ export default function GroupDetailScreen() {
                                     ? (isDarkMode ? '#AEAEB2' : '#8E8E93')
                                     : teamHex,
                                   marginTop: -2
-                                }}>{group?.use_spider_for_teams ? 'SPD' : 'FRZ'}</Text>
+                                }}>{group?.use_spider_for_teams ? 'SPD' : (isDynamic ? 'FRZ EFF.' : 'FRZ')}</Text>
                              </View>
                           </View>
                         </View>
                       </View>
-                      {t.players.map((p: Player) => (
-                        <View key={p.id} style={[styles.teamPlayerRow, { paddingVertical: sharing ? 2 : 4 }]}>
-                          <TouchableOpacity
-                            style={[styles.tpInfo, { marginLeft: 0 }]}
-                            onPress={() => !sharing && handleOpenPlayerEditor(p, t.key as any)}
-                            disabled={sharing}
-                          >
-                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                              <Text style={[styles.tpName, dynamicStyles.text, { fontSize: sharing ? 14 : 15 }]}>{p.nickname}</Text>
-                              {players.some(op => op.id === p.id && (op.role !== p.role || op.strength !== p.strength)) && (
-                                <Ionicons name="flash" size={12} color="#FF9500" />
-                              )}
-                            </View>
-                            <Text style={[styles.tpRole, { color: ROLE_COLORS[p.role], fontSize: sharing ? 9 : 10 }]}>{p.role}</Text>
-                          </TouchableOpacity>
+                      {t.players.map((p: Player) => {
+                        const originalP = players.find(op => op.id === p.id) || p;
+                        const isDynamic = group?.use_dynamic_form === true;
+                        const trend = originalP.form_trend;
+                        const effVal = getPlayerEffStrength(p);
+                        const isCaptain = (captainIds || []).includes(p.id);
+
+                        return (
+                          <View key={p.id} style={[styles.teamPlayerRow, { paddingVertical: sharing ? 2 : 4 }]}>
+                            <TouchableOpacity
+                              style={[styles.tpInfo, { marginLeft: 0 }]}
+                              onPress={() => !sharing && handleOpenPlayerEditor(p, t.key as any)}
+                              disabled={sharing}
+                            >
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                                <Text style={[styles.tpName, dynamicStyles.text, { fontSize: sharing ? 14 : 15 }]}>{p.nickname}</Text>
+                                {isCaptain && (
+                                  <View style={{ backgroundColor: '#FF9500', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 5 }}>
+                                    <Text style={{ color: '#FFFFFF', fontSize: sharing ? 8 : 9, fontWeight: '900' }}>C</Text>
+                                  </View>
+                                )}
+                                {isDynamic && trend === 'up' && (
+                                  <Text style={{ fontSize: sharing ? 11 : 13 }}>🔥</Text>
+                                )}
+                                {isDynamic && trend === 'down' && (
+                                  <Text style={{ fontSize: sharing ? 11 : 13 }}>❄️</Text>
+                                )}
+                                {(originalP.role !== p.role || originalP.strength !== p.strength) && (
+                                  <Ionicons name="flash" size={12} color="#FF9500" />
+                                )}
+                              </View>
+                              <Text style={[styles.tpRole, { color: ROLE_COLORS[p.role], fontSize: sharing ? 9 : 10 }]}>{p.role}</Text>
+                            </TouchableOpacity>
 
                           <View style={styles.tpRight}>
                             <View style={[styles.pStrBadge, { backgroundColor: isDarkMode ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.05)', flexDirection: 'row', gap: sharing ? 6 : 8, paddingHorizontal: sharing ? 6 : 8, paddingVertical: sharing ? 2 : 4, borderRadius: 10 }]}>
@@ -3695,7 +4318,16 @@ export default function GroupDetailScreen() {
                               {showIndividualStrength && isAdminOrOwner && (
                                 <>
                                   <View style={[styles.pDivider, dynamicStyles.divider, { height: 12 }]} />
-                                  <View style={{alignItems: 'center'}}><Text style={[styles.tpStrength, dynamicStyles.text, { fontSize: sharing ? 14 : 16 }]}>{p.strength}</Text><Text style={[styles.pStrLabel, {fontSize: 6}]}>FRZ</Text></View>
+                                  <View style={{alignItems: 'center'}}>
+                                    <Text style={[styles.tpStrength, {
+                                      fontSize: sharing ? 14 : 16,
+                                      fontWeight: '900',
+                                      color: isDynamic && trend === 'up' ? '#34C759' : isDynamic && trend === 'down' ? '#FF3B30' : dynamicStyles.text.color
+                                    }]}>
+                                      {effVal}
+                                    </Text>
+                                    <Text style={[styles.pStrLabel, {fontSize: 6, color: isDynamic && trend === 'up' ? '#34C759' : isDynamic && trend === 'down' ? '#FF3B30' : dynamicStyles.subText.color}]}>{isDynamic && trend && trend !== 'neutral' ? 'FRZ EFF.' : 'FRZ'}</Text>
+                                  </View>
                                 </>
                               )}
                             </View>
@@ -3719,9 +4351,17 @@ export default function GroupDetailScreen() {
                             )}
                           </View>
                         </View>
-                      ))}
+                      );
+                    })}
                     </View>
-                    {i < teamData.length - 1 && sharing && (
+                    {isMultiMatch && i % 2 === 0 && (
+                      <View style={{ alignItems: 'center', marginTop: -22, marginBottom: -4, zIndex: 10, elevation: 10 }}>
+                        <View style={{ backgroundColor: '#007AFF', width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center', borderWidth: 2, borderColor: isDarkMode ? '#111111' : '#F8F9FF', shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.3, shadowRadius: 3 }}>
+                          <Text style={{ color: '#FFF', fontWeight: '900', fontSize: 10 }}>VS</Text>
+                        </View>
+                      </View>
+                    )}
+                    {!isMultiMatch && i < paired.length - 1 && sharing && (
                       <View style={{ alignItems: 'center', marginTop: -22, marginBottom: -4, zIndex: 10, elevation: 10 }}>
                         <View style={{ backgroundColor: '#007AFF', width: 28, height: 28, borderRadius: 14, alignItems: 'center', justifyContent: 'center', borderWidth: 2, borderColor: isDarkMode ? '#111111' : '#F8F9FF', shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.3, shadowRadius: 3 }}>
                           <Text style={{ color: '#FFF', fontWeight: '900', fontSize: 10 }}>VS</Text>
@@ -3731,6 +4371,9 @@ export default function GroupDetailScreen() {
                   </React.Fragment>
                 );
               })}
+              </>
+            );
+          })()}
 
               {sharing && (
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginTop: 10, gap: 8 }}>
@@ -3747,10 +4390,23 @@ export default function GroupDetailScreen() {
             </View>
           </ViewShot>
           {isAdminOrOwner && group?.group_type !== 'tournament' && (
-            <TouchableOpacity style={styles.mainShareBtn} onPress={() => handleOpenResultModal()}>
-              <Ionicons name="save-outline" size={20} color="#FFF" style={{marginRight: 8}} />
-              <Text style={styles.mainShareBtnText}>Registra Risultato Partita</Text>
-            </TouchableOpacity>
+            <View style={{ gap: 10, marginTop: 10 }}>
+              <TouchableOpacity style={styles.mainShareBtn} onPress={() => handleOpenResultModal()}>
+                <Ionicons name="save-outline" size={20} color="#FFF" style={{marginRight: 8}} />
+                <Text style={styles.mainShareBtnText}>
+                  {getPairedTeamData().length > 2 ? `Registra Risultati Sfide (${Math.floor(getPairedTeamData().length / 2)})` : 'Registra Risultato Partita'}
+                </Text>
+              </TouchableOpacity>
+
+              {getPairedTeamData().length > 2 && (
+                <TouchableOpacity style={[styles.mainShareBtn, { backgroundColor: '#34C759' }]} onPress={handleScheduleAllMultiMatches} disabled={generating}>
+                  <Ionicons name="calendar-outline" size={20} color="#FFF" style={{marginRight: 8}} />
+                  <Text style={styles.mainShareBtnText}>
+                    {generating ? 'Programmazione...' : `Programma Tutte le Sfide (${Math.floor(getPairedTeamData().length / 2)})`}
+                  </Text>
+                </TouchableOpacity>
+              )}
+            </View>
           )}
           {isAdminOrOwner && group?.group_type === 'tournament' && (
             <TouchableOpacity
@@ -3818,7 +4474,7 @@ export default function GroupDetailScreen() {
     const statLabels: Record<string, string> = {
       'points': 'PT', 'goals': 'G', 'assists': 'A', 'incisivity': 'INC',
       'bonus': 'BON', 'bp': 'BP', 'bd': 'BD', 'cs': 'CS', 'mg': 'MG', 'ma': 'MA', 'ms': 'MS',
-      'played': 'PG', 'tournament_count': 'TG', 'won': 'V', 'lost': 'P', 'drawn': 'X'
+      'played': 'PG', 'tournament_count': 'TG', 'won': 'V', 'lost': 'P', 'drawn': 'X', 'spider': 'SPD', 'mda': 'MDA'
     };
 
     // Definizione di tutte le colonne possibili per la preview (versione estesa come in orizzontale)
@@ -3837,6 +4493,7 @@ export default function GroupDetailScreen() {
       { id: 'played', short: 'PG', color: '#8E8E93', getValue: (i: any) => i.played, bold: false },
       { id: 'tournament_count', short: 'TG', color: '#5856D6', getValue: (i: any) => i.tournament_count, bold: false },
       { id: 'spider', short: 'SPD', color: '#007AFF', getValue: (i: any) => spiderScoresMap[i.player_id] !== undefined ? spiderScoresMap[i.player_id] : '--', bold: true },
+      { id: 'mda', short: 'MDA', color: '#FF9500', getValue: (i: any) => (i.avg_opponent_strength || 0).toFixed(1), bold: false },
     ];
 
     if (isTournament) {
@@ -3888,29 +4545,36 @@ export default function GroupDetailScreen() {
                      {otherCols.map(c => <StatHeader key={c.id} label={c.short} width={28} fontSize={8} />)}
                    </View>
                 </View>
-                {/* Visualizzazione fino a 30 giocatori */}
-                {sortedData.slice(0, 30).map((item, index) => (
-                  <View key={item.player_id} style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 3, paddingHorizontal: 8, borderBottomWidth: 1, borderBottomColor: 'rgba(0,0,0,0.05)' }}>
-                    <View style={{ width: 115, flexDirection: 'row', alignItems: 'center' }}>
-                      <View style={{ width: 22, alignItems: 'center' }}>
-                        {index < 3 && !isTournament ? (
-                          <View style={{ alignItems: 'center', justifyContent: 'center' }}>
-                            <Ionicons name="ribbon" size={16} color={index === 0 ? '#FFD60A' : index === 1 ? '#C0C0C0' : '#CD7F32'} />
-                            <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, justifyContent: 'center', alignItems: 'center' }}>
-                              <Text style={{ fontSize: 6, fontWeight: '900', color: '#000' }}>{index + 1}</Text>
+                {sortedData.slice(0, 30).map((item, index) => {
+                  const p = players.find(x => String(x.id).trim() === String(item.player_id).trim());
+                  const isDynamic = group?.use_dynamic_form === true;
+                  const trend = p?.form_trend;
+
+                  return (
+                    <View key={item.player_id} style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 3, paddingHorizontal: 8, borderBottomWidth: 1, borderBottomColor: 'rgba(0,0,0,0.05)' }}>
+                      <View style={{ width: 115, flexDirection: 'row', alignItems: 'center' }}>
+                        <View style={{ width: 22, alignItems: 'center' }}>
+                          {index < 3 && !isTournament ? (
+                            <View style={{ alignItems: 'center', justifyContent: 'center' }}>
+                              <Ionicons name="ribbon" size={16} color={index === 0 ? '#FFD60A' : index === 1 ? '#C0C0C0' : '#CD7F32'} />
+                              <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, justifyContent: 'center', alignItems: 'center' }}>
+                                <Text style={{ fontSize: 6, fontWeight: '900', color: '#000' }}>{index + 1}</Text>
+                              </View>
                             </View>
+                          ) : (
+                            <Text style={[dynamicStyles.text, { fontSize: 10, fontWeight: '700' }]}>{index + 1}</Text>
+                          )}
+                        </View>
+                        <Text style={[dynamicStyles.text, { fontSize: 10, fontWeight: '700', marginLeft: 4 }]} numberOfLines={1}>{item.nickname}</Text>
+                        {isDynamic && trend === 'up' && <Text style={{ fontSize: 9, marginLeft: 2 }}>🔥</Text>}
+                        {isDynamic && trend === 'down' && <Text style={{ fontSize: 9, marginLeft: 2 }}>❄️</Text>}
+                        <View style={{ flex: 1 }} />
+                        {item.last_trend && (
+                          <View style={{ backgroundColor: item.last_trend === 'W' ? '#34C759' : item.last_trend === 'D' ? '#FF9500' : '#FF3B30', width: 12, height: 12, borderRadius: 6, marginLeft: 2, alignItems: 'center', justifyContent: 'center' }}>
+                            <Ionicons name={item.last_trend === 'W' ? "arrow-up" : item.last_trend === 'L' ? "arrow-down" : "remove"} size={7} color="#FFF" />
                           </View>
-                        ) : (
-                          <Text style={[dynamicStyles.text, { fontSize: 10, fontWeight: '700' }]}>{index + 1}</Text>
                         )}
                       </View>
-                      <Text style={[dynamicStyles.text, { fontSize: 10, fontWeight: '700', marginLeft: 4, flex: 1 }]} numberOfLines={1}>{item.nickname}</Text>
-                      {item.last_trend && (
-                        <View style={{ backgroundColor: item.last_trend === 'W' ? '#34C759' : item.last_trend === 'D' ? '#FF9500' : '#FF3B30', width: 12, height: 12, borderRadius: 6, marginLeft: 2, alignItems: 'center', justifyContent: 'center' }}>
-                          <Ionicons name={item.last_trend === 'W' ? "arrow-up" : item.last_trend === 'L' ? "arrow-down" : "remove"} size={7} color="#FFF" />
-                        </View>
-                      )}
-                    </View>
                     <View style={{ flex: 1, flexDirection: 'row', justifyContent: 'space-around' }}>
                       <StatValue value={selectedCol.getValue(item)} width={28} color={selectedCol.color} bold={selectedCol.bold !== false} fontSize={9} />
                       {otherCols.map(c => (
@@ -3918,7 +4582,8 @@ export default function GroupDetailScreen() {
                       ))}
                     </View>
                   </View>
-                ))}
+                );
+              })}
              </View>
 
              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginTop: 15, gap: 10 }}>
@@ -4219,6 +4884,146 @@ export default function GroupDetailScreen() {
           </View>
         </View>
       </View>
+      </Modal>
+    );
+  };
+
+
+  const renderPodiumSharePreview = () => {
+    if (!sharingPodium) return null;
+    const rankings = getTournamentFinalRankings();
+
+    return (
+      <Modal visible={true} transparent={true} animationType="fade" onRequestClose={() => setSharingPodium(false)}>
+        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.9)', justifyContent: 'center', alignItems: 'center' }}>
+          <TouchableWithoutFeedback onPress={() => setSharingPodium(false)}>
+            <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }} />
+          </TouchableWithoutFeedback>
+          <View style={{ width: '96%', maxWidth: 520 }}>
+            <ViewShot ref={podiumViewShotRef} options={{ format: "png", quality: 1.0 }} style={{ backgroundColor: isDarkMode ? '#1C1C1E' : '#FFFFFF', padding: 20, borderRadius: 24, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
+
+              {/* Header */}
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
+                <View style={{ flex: 1 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <Ionicons name="trophy" size={26} color="#FFD60A" />
+                    <Text style={[dynamicStyles.text, { fontSize: 20, fontWeight: '900', letterSpacing: 0.5 }]}>ALBO D'ORO TORNEO</Text>
+                  </View>
+                  <Text style={[dynamicStyles.subText, { fontSize: 13, fontWeight: '700', marginTop: 3 }]}>{group?.name || 'Easyliga'}</Text>
+                </View>
+                <View style={{ width: 44, height: 44, borderRadius: 22, overflow: 'hidden', backgroundColor: '#FFF', borderWidth: 1, borderColor: '#E5E5EA', justifyContent: 'center', alignItems: 'center' }}>
+                  <Image source={require('../../assets/images/icon.png')} style={{ width: 44, height: 44 }} resizeMode="contain" />
+                </View>
+              </View>
+
+              {/* Ranking List */}
+              <View style={{ gap: 12 }}>
+                {rankings.map((team, idx) => {
+                  const jerseyHex = getJerseyHex(team.color);
+                  const isGold = team.pos === 1;
+                  const isSilver = team.pos === 2;
+                  const isBronze = team.pos === 3;
+
+                  const cardBg = isGold ? (isDarkMode ? '#2C2A15' : '#FFFDF0') :
+                                 isSilver ? (isDarkMode ? '#252528' : '#F8F9FA') :
+                                 isBronze ? (isDarkMode ? '#2A221C' : '#FFF9F5') :
+                                 (isDarkMode ? '#2C2C2E' : '#F2F2F7');
+
+                  const borderCol = isGold ? '#FFD60A' :
+                                    isSilver ? '#C0C0C0' :
+                                    isBronze ? '#CD7F32' :
+                                    (isDarkMode ? '#3A3A3C' : '#E5E5EA');
+
+                  return (
+                    <View
+                      key={idx}
+                      style={{
+                        backgroundColor: cardBg,
+                        borderRadius: 16,
+                        padding: 12,
+                        borderWidth: isGold ? 2 : 1,
+                        borderColor: borderCol,
+                        shadowColor: '#000',
+                        shadowOpacity: 0.08,
+                        shadowRadius: 4,
+                        elevation: 2
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
+                          <View style={{ width: 28, alignItems: 'center', justifyContent: 'center' }}>
+                            <Ionicons name={team.icon as any} size={24} color={team.iconColor} />
+                          </View>
+                          <Text style={{ fontSize: 16, fontWeight: '900', color: team.iconColor, width: 24 }}>{team.pos}°</Text>
+
+                          <View style={{ width: 32, height: 32, borderRadius: 16, borderWidth: 2, borderColor: jerseyHex, overflow: 'hidden', backgroundColor: '#FFF', justifyContent: 'center', alignItems: 'center' }}>
+                            {team.logo ? <Image source={{ uri: team.logo }} style={{ width: '100%', height: '100%' }} resizeMode="contain" /> : <Ionicons name="shirt" size={18} color={jerseyHex} />}
+                          </View>
+
+                          <View style={{ flex: 1 }}>
+                            <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '900' }]} numberOfLines={1}>
+                              {team.name.toUpperCase()}
+                            </Text>
+                            <Text style={{ fontSize: 10, fontWeight: '800', color: team.iconColor }}>
+                              {team.label}
+                            </Text>
+                          </View>
+                        </View>
+                      </View>
+
+                      {/* Lista Giocatori */}
+                      {team.players && team.players.length > 0 && (
+                        <View style={{ marginTop: 8, paddingTop: 6, borderTopWidth: 0.5, borderTopColor: borderCol + '60', flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                          {team.players.map((p, pIdx) => (
+                            <View key={p.id || pIdx} style={{ backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8 }}>
+                              <Text style={{ fontSize: 10, fontWeight: '700', color: dynamicStyles.text.color }}>{p.nickname}</Text>
+                            </View>
+                          ))}
+                        </View>
+                      )}
+                    </View>
+                  );
+                })}
+              </View>
+
+              {/* Footer */}
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginTop: 18, gap: 8 }}>
+                <Text style={[dynamicStyles.subText, { fontSize: 9, fontWeight: '800', letterSpacing: 1 }]}>GENERATO CON EASYLIGA</Text>
+                <View style={{ width: 18, height: 18, borderRadius: 9, overflow: 'hidden', backgroundColor: '#FFF', borderWidth: 1, borderColor: '#E5E5EA' }}>
+                  <Image source={require('../../assets/images/icon.png')} style={{ width: 18, height: 18 }} resizeMode="contain" />
+                </View>
+              </View>
+
+            </ViewShot>
+
+            {/* Buttons */}
+            <View style={{ flexDirection: 'row', gap: 12, marginTop: 15, justifyContent: 'center' }}>
+              <TouchableOpacity
+                onPress={async () => {
+                  try {
+                    if (podiumViewShotRef.current) {
+                      const uri = await (podiumViewShotRef.current as any).capture();
+                      await Sharing.shareAsync(uri);
+                    }
+                  } catch (e) { Alert.alert('Errore', 'Impossibile condividere l\'immagine'); }
+                }}
+                style={{ backgroundColor: '#34C759', paddingVertical: 12, paddingHorizontal: 25, borderRadius: 14, flexDirection: 'row', alignItems: 'center', gap: 8 }}
+              >
+                <Ionicons name="share-social" size={20} color="#FFF" />
+                <Text style={{ color: '#FFF', fontWeight: '900', fontSize: 14 }}>CONDIVIDI</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={() => setSharingPodium(false)}
+                style={{ backgroundColor: '#FF3B30', paddingVertical: 12, paddingHorizontal: 25, borderRadius: 14, flexDirection: 'row', alignItems: 'center', gap: 8 }}
+              >
+                <Ionicons name="close-circle" size={20} color="#FFF" />
+                <Text style={{ color: '#FFF', fontWeight: '900', fontSize: 14 }}>{Platform.OS === 'web' ? 'CHIUDI' : 'CHIUDI ANTEPRIMA'}</Text>
+              </TouchableOpacity>
+            </View>
+
+          </View>
+        </View>
       </Modal>
     );
   };
@@ -5007,6 +5812,251 @@ export default function GroupDetailScreen() {
     );
   };
 
+  const renderLogoPickerModal = () => {
+    if (!logoPickerTeamKey) return null;
+    const { name: teamName, color: teamColor, logo: currentLogo } = getTargetTeamInfoForAi(logoPickerTeamKey);
+
+    return (
+      <Modal visible={!!logoPickerTeamKey} transparent animationType="fade" onRequestClose={() => setLogoPickerTeamKey(null)}>
+        <View style={[styles.modalOverlay, { justifyContent: 'center', alignItems: 'center', padding: 16 }]}>
+          <TouchableOpacity style={StyleSheet.absoluteFill} activeOpacity={1} onPress={() => setLogoPickerTeamKey(null)} />
+          <View style={[styles.modalContent, dynamicStyles.modalContent, { width: '100%', maxWidth: 380, borderRadius: 22, padding: 20 }]}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={[dynamicStyles.text, { fontSize: 17, fontWeight: '900' }]}>Imposta Stemma Squadra</Text>
+                <Text style={[dynamicStyles.subText, { fontSize: 12, marginTop: 2 }]}>{teamName} ({teamColor})</Text>
+              </View>
+              <TouchableOpacity onPress={() => setLogoPickerTeamKey(null)} style={{ padding: 4 }}>
+                <Ionicons name="close-circle" size={26} color={isDarkMode ? "#AAA" : "#8E8E93"} />
+              </TouchableOpacity>
+            </View>
+
+            <Text style={[dynamicStyles.subText, { fontSize: 13, marginBottom: 16 }]}>
+              Scegli come vuoi impostare il logo:
+            </Text>
+
+            <View style={{ gap: 10 }}>
+              <TouchableOpacity
+                onPress={() => {
+                  const key = logoPickerTeamKey;
+                  setLogoPickerTeamKey(null);
+                  openAiLogoModal(key);
+                }}
+                style={{
+                  backgroundColor: '#E040FB',
+                  paddingVertical: 14,
+                  paddingHorizontal: 16,
+                  borderRadius: 14,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 10
+                }}
+              >
+                <Ionicons name="sparkles" size={20} color="#FFF" />
+                <Text style={{ color: '#FFF', fontSize: 15, fontWeight: '900' }}>✨ Genera con AI</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={() => {
+                  const key = logoPickerTeamKey;
+                  setLogoPickerTeamKey(null);
+                  pickImageFromGallery(key);
+                }}
+                style={{
+                  backgroundColor: '#007AFF',
+                  paddingVertical: 14,
+                  paddingHorizontal: 16,
+                  borderRadius: 14,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 10
+                }}
+              >
+                <Ionicons name="images" size={20} color="#FFF" />
+                <Text style={{ color: '#FFF', fontSize: 15, fontWeight: '900' }}>📁 Dalla Galleria Foto</Text>
+              </TouchableOpacity>
+
+              {!!currentLogo && (
+                <TouchableOpacity
+                  onPress={() => {
+                    const key = logoPickerTeamKey;
+                    setLogoPickerTeamKey(null);
+                    applyLogoToTeam('', key);
+                  }}
+                  style={{
+                    backgroundColor: isDarkMode ? '#3A1F21' : '#FF3B3015',
+                    paddingVertical: 12,
+                    paddingHorizontal: 16,
+                    borderRadius: 14,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 8,
+                    borderWidth: 1,
+                    borderColor: '#FF3B3040'
+                  }}
+                >
+                  <Ionicons name="trash-outline" size={18} color="#FF3B30" />
+                  <Text style={{ color: '#FF3B30', fontSize: 14, fontWeight: '800' }}>Rimuovi Stemma Attuale</Text>
+                </TouchableOpacity>
+              )}
+
+              <TouchableOpacity
+                onPress={() => setLogoPickerTeamKey(null)}
+                style={{
+                  backgroundColor: isDarkMode ? '#2C2C2E' : '#F2F2F7',
+                  paddingVertical: 12,
+                  borderRadius: 14,
+                  alignItems: 'center',
+                  marginTop: 2
+                }}
+              >
+                <Text style={[dynamicStyles.subText, { fontSize: 14, fontWeight: '700' }]}>Annulla</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+    );
+  };
+
+  const renderAiLogoModal = () => {
+    if (!showAiLogoModal) return null;
+    const { name: teamName, color: teamColor } = getTargetTeamInfoForAi(aiLogoTeamKey);
+
+    return (
+      <Modal visible={showAiLogoModal} transparent animationType="slide" onRequestClose={() => !generatingAiLogo && setShowAiLogoModal(false)}>
+        <View style={[styles.modalOverlay, { justifyContent: 'center', alignItems: 'center', padding: 14 }]}>
+          <TouchableOpacity style={StyleSheet.absoluteFill} activeOpacity={1} onPress={() => !generatingAiLogo && setShowAiLogoModal(false)} />
+          <View style={[styles.modalContent, dynamicStyles.modalContent, { width: '100%', maxWidth: 420, borderRadius: 20, padding: 20, maxHeight: '90%' }]}>
+            {/* Header Modal */}
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                <View style={{ backgroundColor: '#E040FB20', width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center' }}>
+                  <Ionicons name="sparkles" size={20} color="#E040FB" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={[dynamicStyles.text, { fontSize: 16, fontWeight: '900' }]}>Stemma Squadra con AI</Text>
+                  <Text style={[dynamicStyles.subText, { fontSize: 11 }]}>{teamName} ({teamColor})</Text>
+                </View>
+              </View>
+              <TouchableOpacity onPress={() => !generatingAiLogo && setShowAiLogoModal(false)} style={{ padding: 4 }}>
+                <Ionicons name="close-circle" size={26} color={isDarkMode ? "#AAA" : "#8E8E93"} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ gap: 12 }}>
+              {/* Input Prompt */}
+              <View style={{ backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF', padding: 12, borderRadius: 14, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                  <Text style={[dynamicStyles.text, { fontSize: 12, fontWeight: '800' }]}>Descrivi lo Stemma Desiderato:</Text>
+                  <TouchableOpacity
+                    onPress={() => suggestAiPrompt(aiLogoTeamKey)}
+                    disabled={generatingAiLogo}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: '#E040FB15', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 8 }}
+                  >
+                    <Ionicons name="wand-outline" size={12} color="#E040FB" />
+                    <Text style={{ fontSize: 10, fontWeight: '800', color: '#E040FB' }}>Suggerisci</Text>
+                  </TouchableOpacity>
+                </View>
+
+                <TextInput
+                  style={[dynamicStyles.input, { borderRadius: 10, padding: 10, fontSize: 13, minHeight: 70, textAlignVertical: 'top' }]}
+                  multiline
+                  numberOfLines={3}
+                  value={aiPromptText}
+                  onChangeText={(text) => {
+                    setAiPromptText(text);
+                    if (aiLogoError) setAiLogoError(null);
+                  }}
+                  placeholder="es. Un leone ruggente stilizzato in rosso e nero..."
+                  placeholderTextColor={isDarkMode ? "#8E8E93" : "#C7C7CC"}
+                  editable={!generatingAiLogo}
+                />
+              </View>
+
+              {!!aiLogoError && (
+                <View style={{ backgroundColor: '#FF3B3015', borderWidth: 1, borderColor: '#FF3B3040', borderRadius: 12, padding: 10 }}>
+                  <Text style={{ color: '#FF3B30', fontSize: 12, fontWeight: '700', textAlign: 'center' }}>{aiLogoError}</Text>
+                </View>
+              )}
+
+              {/* Pulsante Genera / Rigenera */}
+              <TouchableOpacity
+                onPress={handleGenerateAiLogo}
+                disabled={generatingAiLogo || aiRegenCooldown > 0}
+                style={{
+                  backgroundColor: (generatingAiLogo || aiRegenCooldown > 0) ? (isDarkMode ? '#3A3A3C' : '#C7C7CC') : '#E040FB',
+                  paddingVertical: 12,
+                  borderRadius: 12,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  flexDirection: 'row',
+                  gap: 8,
+                  opacity: (generatingAiLogo || aiRegenCooldown > 0) ? 0.7 : 1
+                }}
+              >
+                {generatingAiLogo ? (
+                  <ActivityIndicator size="small" color="#FFF" />
+                ) : (
+                  <Ionicons name="sparkles" size={18} color="#FFF" />
+                )}
+                <Text style={{ color: '#FFF', fontSize: 14, fontWeight: '900' }}>
+                  {generatingAiLogo
+                    ? 'Creazione Stemma in corso...'
+                    : aiRegenCooldown > 0
+                    ? `⏳ Attendi ${aiRegenCooldown}s per rigenerare`
+                    : (generatedAiLogoUri ? '🔄 Rigenera Nuovo Logo' : '✨ Genera Logo con AI')}
+                </Text>
+              </TouchableOpacity>
+
+              {/* Box Anteprima Logo Generato */}
+              {generatingAiLogo && (
+                <View style={{ height: 180, backgroundColor: isDarkMode ? '#2C2C2E' : '#F2F2F7', borderRadius: 16, alignItems: 'center', justifyContent: 'center', gap: 10, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
+                  <ActivityIndicator size="large" color="#E040FB" />
+                  <Text style={[dynamicStyles.subText, { fontSize: 12, fontWeight: '700' }]}>L'AI sta disegnando il tuo stemma...</Text>
+                </View>
+              )}
+
+              {generatedAiLogoUri && !generatingAiLogo && (
+                <View style={{ alignItems: 'center', gap: 12, marginTop: 4 }}>
+                  <View style={{ width: 160, height: 160, borderRadius: 80, overflow: 'hidden', borderWidth: 3, borderColor: '#E040FB', backgroundColor: '#FFF', elevation: 6, shadowColor: '#000', shadowOffset: { width: 0, height: 3 }, shadowOpacity: 0.25, shadowRadius: 5 }}>
+                    <Image source={{ uri: generatedAiLogoUri }} style={{ width: '100%', height: '100%' }} resizeMode="cover" />
+                  </View>
+
+                  <TouchableOpacity
+                    onPress={() => {
+                      applyLogoToTeam(generatedAiLogoUri, aiLogoTeamKey);
+                      setShowAiLogoModal(false);
+                      if (Platform.OS !== 'web') {
+                        Alert.alert('Stemma Applicato! 🎨', `Il nuovo stemma AI è stato applicato a ${teamName}!`);
+                      }
+                    }}
+                    style={{
+                      backgroundColor: '#34C759',
+                      width: '100%',
+                      paddingVertical: 12,
+                      borderRadius: 12,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexDirection: 'row',
+                      gap: 8
+                    }}
+                  >
+                    <Ionicons name="checkmark-circle" size={20} color="#FFF" />
+                    <Text style={{ color: '#FFF', fontSize: 14, fontWeight: '900' }}>Applica alla Squadra</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+    );
+  };
+
   const renderSharingSettingsModal = () => {
     if (!showSharingSettingsModal) return null;
 
@@ -5254,9 +6304,9 @@ export default function GroupDetailScreen() {
     if (!showCalcettoSettingsModal) return null;
 
     const sections = [
-      { id: 'format', icon: '⚽', label: 'Formato & Punti' },
+      { id: 'format', icon: '⚽', label: 'Formato' },
       { id: 'views', icon: '👁️', label: 'Visualizzazione' },
-      { id: 'tiebreakers', icon: '📊', label: 'Parità Punti' },
+      { id: 'tiebreakers', icon: '📊', label: 'Punti' },
     ];
 
     if (group?.group_type === 'tournament') {
@@ -5286,9 +6336,9 @@ export default function GroupDetailScreen() {
               </TouchableOpacity>
             </View>
 
-            <View style={{ padding: 16 }}>
+            <ScrollView showsVerticalScrollIndicator={false} style={{ padding: 12 }}>
               {/* Tab/Pilloli di Navigazione Rapida */}
-              <View style={{ flexDirection: 'row', gap: 6, marginBottom: 16 }}>
+              <View style={{ flexDirection: 'row', gap: 6, marginBottom: 12 }}>
                 {sections.map((sec, idx) => {
                   const isSelected = idx === activeIndex;
                   return (
@@ -5297,7 +6347,7 @@ export default function GroupDetailScreen() {
                       onPress={() => setCalcettoStepIndex(idx)}
                       style={{
                         flex: 1,
-                        paddingVertical: 8,
+                        paddingVertical: 6,
                         paddingHorizontal: 4,
                         borderRadius: 10,
                         backgroundColor: isSelected ? '#E040FB' : (isDarkMode ? '#2C2C2E' : '#F2F2F7'),
@@ -5307,7 +6357,7 @@ export default function GroupDetailScreen() {
                         borderColor: isSelected ? '#E040FB' : (isDarkMode ? '#3A3A3C' : '#E5E5EA'),
                       }}
                     >
-                      <Text style={{ fontSize: 14, marginBottom: 2 }}>{sec.icon}</Text>
+                      <Text style={{ fontSize: 13, marginBottom: 1 }}>{sec.icon}</Text>
                       <Text
                         numberOfLines={1}
                         style={{
@@ -5325,12 +6375,48 @@ export default function GroupDetailScreen() {
 
               {/* CONTENUTO SCHEDA ATTIVA */}
               {activeSection.id === 'format' && (
-                <View style={{ gap: 14 }}>
+                <View style={{ gap: 8 }}>
+                  {/* Partite da Generare */}
+                  <View style={{ backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF', padding: 10, borderRadius: 12, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
+                    <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '800', marginBottom: 2 }]}>⚽ Partite da Generare</Text>
+                    <Text style={[dynamicStyles.subText, { fontSize: 10, marginBottom: 8 }]}>
+                      Scegli quante sfide bilanciate creare contemporaneamente.
+                    </Text>
+                    <View style={{ flexDirection: 'row', gap: 6 }}>
+                      {[1, 2, 3].map(n => (
+                        <TouchableOpacity
+                          key={n}
+                          onPress={() => {
+                            setNumMatchesToGenerate(n);
+                            handleUpdateGroupSettings({ num_matches_to_generate: n });
+                          }}
+                          style={{
+                            flex: 1,
+                            paddingVertical: 8,
+                            borderRadius: 8,
+                            backgroundColor: numMatchesToGenerate === n ? '#007AFF' : (isDarkMode ? '#1C1C1E' : '#FFFFFF'),
+                            borderWidth: 1,
+                            borderColor: numMatchesToGenerate === n ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA'),
+                            alignItems: 'center',
+                            justifyContent: 'center'
+                          }}
+                        >
+                          <Text style={{ fontSize: 11, fontWeight: '900', color: numMatchesToGenerate === n ? '#FFF' : dynamicStyles.text.color }}>
+                            {n} {n === 1 ? 'Partita' : 'Partite'}
+                          </Text>
+                          <Text style={{ fontSize: 9, fontWeight: '700', color: numMatchesToGenerate === n ? 'rgba(255,255,255,0.8)' : dynamicStyles.subText.color, marginTop: 1 }}>
+                            ({matchType * 2 * n} Giocatori)
+                          </Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  </View>
+
                   {/* Formato Partita */}
-                  <View style={{ backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF', padding: 14, borderRadius: 14, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
-                    <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '800', marginBottom: 10 }]}>⚽ Formato Partita</Text>
+                  <View style={{ backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF', padding: 10, borderRadius: 12, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
+                    <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '800', marginBottom: 6 }]}>⚽ Formato Partita</Text>
                     <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <Text style={[dynamicStyles.subText, { fontSize: 12, fontWeight: '700' }]}>Giocatori per Squadra</Text>
+                      <Text style={[dynamicStyles.subText, { fontSize: 11, fontWeight: '700' }]}>Giocatori per Squadra</Text>
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                         <View style={[dynamicStyles.card, { flexDirection: 'row', alignItems: 'center', padding: 2, borderRadius: 8, borderWidth: 1 }]}>
                           {isAdminOrOwner && (
@@ -5340,12 +6426,12 @@ export default function GroupDetailScreen() {
                                 setMatchType(newVal);
                                 handleUpdateGroupSettings({ match_type: newVal });
                               }}
-                              style={{ width: 30, height: 30, borderRadius: 6, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
+                              style={{ width: 28, height: 28, borderRadius: 6, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
                             >
-                              <Ionicons name="remove" size={16} color={isDarkMode ? "#FFF" : "#000"} />
+                              <Ionicons name="remove" size={14} color={isDarkMode ? "#FFF" : "#000"} />
                             </TouchableOpacity>
                           )}
-                          <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '900', minWidth: 26, textAlign: 'center' }]}>{matchType}</Text>
+                          <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '900', minWidth: 24, textAlign: 'center' }]}>{matchType}</Text>
                           {isAdminOrOwner && (
                             <TouchableOpacity
                               onPress={() => {
@@ -5353,45 +6439,65 @@ export default function GroupDetailScreen() {
                                 setMatchType(newVal);
                                 handleUpdateGroupSettings({ match_type: newVal });
                               }}
-                              style={{ width: 30, height: 30, borderRadius: 6, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
+                              style={{ width: 28, height: 28, borderRadius: 6, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
                             >
-                              <Ionicons name="add" size={16} color={isDarkMode ? "#FFF" : "#000"} />
+                              <Ionicons name="add" size={14} color={isDarkMode ? "#FFF" : "#000"} />
                             </TouchableOpacity>
                           )}
                         </View>
-                        <View style={{ backgroundColor: '#E040FB15', paddingHorizontal: 8, paddingVertical: 6, borderRadius: 8 }}>
-                          <Text style={{ fontSize: 13, fontWeight: '900', color: '#E040FB' }}>{matchType} vs {matchType}</Text>
+                        <View style={{ backgroundColor: '#E040FB15', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6 }}>
+                          <Text style={{ fontSize: 12, fontWeight: '900', color: '#E040FB' }}>{matchType} vs {matchType}</Text>
                         </View>
                       </View>
                     </View>
                   </View>
 
-                  {/* Assegnazione Punti */}
-                  {isAdminOrOwner && (
-                    <View style={{ backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF', padding: 14, borderRadius: 14, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
-                      <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '800', marginBottom: 10 }]}>🏆 Assegnazione Punti</Text>
-                      <View style={{ flexDirection: 'row', gap: 15 }}>
-                        <View style={{ flex: 1 }}>
-                          <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 12, fontWeight: '700', marginBottom: 4 }]}>Punti Vittoria</Text>
-                          <TextInput
-                            style={[styles.scoreInput, dynamicStyles.input, { height: 42, fontSize: 16, fontWeight: '800', textAlign: 'center', borderRadius: 8 }]}
-                            keyboardType="numeric"
-                            value={String(group?.points_win ?? 3)}
-                            onChangeText={(v) => handleUpdateGroupSettings({ points_win: parseInt(v) || 0 })}
-                          />
-                        </View>
-                        <View style={{ flex: 1 }}>
-                          <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 12, fontWeight: '700', marginBottom: 4 }]}>Punti Pareggio</Text>
-                          <TextInput
-                            style={[styles.scoreInput, dynamicStyles.input, { height: 42, fontSize: 16, fontWeight: '800', textAlign: 'center', borderRadius: 8 }]}
-                            keyboardType="numeric"
-                            value={String(group?.points_draw ?? 1)}
-                            onChangeText={(v) => handleUpdateGroupSettings({ points_draw: parseInt(v) || 0 })}
-                          />
-                        </View>
-                      </View>
+                  {/* Criterio Bilanciamento Squadre */}
+                  <View style={{ backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF', padding: 10, borderRadius: 12, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
+                    <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '800', marginBottom: 2 }]}>⚖️ Criterio Bilanciamento Squadre</Text>
+                    <Text style={[dynamicStyles.subText, { fontSize: 10, marginBottom: 8 }]}>
+                      Scegli se bilanciare la forza delle squadre per Voto Manuale o Grafico Spider.
+                    </Text>
+                    <View style={{ flexDirection: 'row', gap: 6 }}>
+                      <TouchableOpacity
+                        onPress={() => handleUpdateGroupSettings({ use_spider_for_teams: false })}
+                        style={{
+                          flex: 1,
+                          paddingVertical: 8,
+                          paddingHorizontal: 10,
+                          borderRadius: 8,
+                          backgroundColor: !group?.use_spider_for_teams ? '#007AFF' : (isDarkMode ? '#1C1C1E' : '#FFFFFF'),
+                          borderWidth: 1,
+                          borderColor: !group?.use_spider_for_teams ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA'),
+                          alignItems: 'center',
+                          justifyContent: 'center'
+                        }}
+                      >
+                        <Text style={{ fontSize: 11, fontWeight: '900', color: !group?.use_spider_for_teams ? '#FFF' : dynamicStyles.text.color }}>
+                          🏋️ Forza (FRZ)
+                        </Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        onPress={() => handleUpdateGroupSettings({ use_spider_for_teams: true })}
+                        style={{
+                          flex: 1,
+                          paddingVertical: 8,
+                          paddingHorizontal: 10,
+                          borderRadius: 8,
+                          backgroundColor: group?.use_spider_for_teams ? '#007AFF' : (isDarkMode ? '#1C1C1E' : '#FFFFFF'),
+                          borderWidth: 1,
+                          borderColor: group?.use_spider_for_teams ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA'),
+                          alignItems: 'center',
+                          justifyContent: 'center'
+                        }}
+                      >
+                        <Text style={{ fontSize: 11, fontWeight: '900', color: group?.use_spider_for_teams ? '#FFF' : dynamicStyles.text.color }}>
+                          🕸️ Spider (SPD)
+                        </Text>
+                      </TouchableOpacity>
                     </View>
-                  )}
+                  </View>
                 </View>
               )}
 
@@ -5428,44 +6534,130 @@ export default function GroupDetailScreen() {
                       onValueChange={(v) => handleUpdateGroupSettings({ show_hidden_players: v })}
                     />
                   </View>
+
+                  <View style={[styles.detailDivider, dynamicStyles.divider, { marginHorizontal: 0, opacity: 0.3 }]} />
+
+                  <View style={styles.bonusRow}>
+                    <View style={{ flex: 1, paddingRight: 10 }}>
+                      <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '700' }]}>🎂 Notifiche Compleanni</Text>
+                      <Text style={[dynamicStyles.subText, { fontSize: 11, marginTop: 1 }]}>Ricevi avvisi e promemoria per i compleanni dei giocatori</Text>
+                    </View>
+                    <Switch
+                      style={{ transform: [{ scale: 1.1 }] }}
+                      trackColor={{ false: '#767577', true: '#FF2D55' }}
+                      thumbColor="#FFF"
+                      value={group?.show_birthday_notifications !== false}
+                      onValueChange={(v) => handleUpdateGroupSettings({ show_birthday_notifications: v })}
+                    />
+                  </View>
+
+                  {group?.show_birthday_notifications !== false && (
+                    <TouchableOpacity
+                      onPress={async () => {
+                        try {
+                          const { status } = await Notifications.requestPermissionsAsync();
+                          if (status !== 'granted') {
+                            Alert.alert('Permessi Notifica', 'I permessi per le notifiche non sono stati concessi nelle impostazioni del telefono.');
+                            return;
+                          }
+                          if (Platform.OS === 'android') {
+                            await Notifications.setNotificationChannelAsync('default', {
+                              name: 'Compleanni & Notifiche',
+                              importance: Notifications.AndroidImportance.MAX,
+                              vibrationPattern: [0, 250, 250, 250],
+                              sound: 'default',
+                              showBadge: true,
+                            });
+                          }
+                          await Notifications.scheduleNotificationAsync({
+                            content: {
+                              title: "🎂 Test Notifica Compleanno!",
+                              body: "Le notifiche dei compleanni sono attive e funzionanti sul tuo telefono! ⚽🎉",
+                              sound: true,
+                              priority: Notifications.AndroidNotificationPriority.MAX,
+                              channelId: 'default',
+                            },
+                            trigger: { seconds: 1 },
+                          });
+                          Alert.alert('Test Notifica', 'Notifica inviata! Controlla la tendina in alto tra 1 secondo.');
+                        } catch (e: any) {
+                          Alert.alert('Errore Notifica', e.message || 'Errore durante invio notifica.');
+                        }
+                      }}
+                      style={{ backgroundColor: '#FF2D5515', borderRadius: 10, paddingVertical: 10, paddingHorizontal: 12, marginTop: 10, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, borderWidth: 1, borderColor: '#FF2D5540' }}
+                    >
+                      <Ionicons name="notifications" size={16} color="#FF2D55" />
+                      <Text style={{ fontSize: 12, fontWeight: '800', color: '#FF2D55' }}>Invia Notifica di Prova Adesso</Text>
+                    </TouchableOpacity>
+                  )}
                 </View>
               )}
 
               {activeSection.id === 'tiebreakers' && (
-                <View style={{ backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF', padding: 14, borderRadius: 14, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
-                  <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '800', marginBottom: 4 }]}>📊 Criteri Parità Punti (Ordine)</Text>
-                  <Text style={[dynamicStyles.subText, { fontSize: 11, marginBottom: 14 }]}>
-                    Stabilisci i criteri di spareggio in classifica a parità di punteggio.
-                  </Text>
-
-                  <View style={{ gap: 12 }}>
-                    {[1, 2].map((num) => {
-                      const currentId = num === 1 ? (group?.tie_breaker_1 || 'ratio') : (group?.tie_breaker_2 || 'incisivity');
-                      const options = [
-                        { id: 'ratio', label: 'Media Punti Partita' },
-                        { id: 'played', label: 'Partite Giocate' },
-                        { id: 'goals', label: 'Goal' },
-                        { id: 'assists', label: 'Assist' },
-                        { id: 'bonus', label: 'Bonus' },
-                        { id: 'incisivity', label: 'Incisività' },
-                      ];
-                      const currentLabel = options.find(o => o.id === currentId)?.label || 'Seleziona';
-
-                      return (
-                        <View key={num} style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                          <View style={{ width: 28, height: 28, borderRadius: 14, backgroundColor: '#007AFF', alignItems: 'center', justifyContent: 'center' }}>
-                            <Text style={{ color: '#FFF', fontSize: 13, fontWeight: '900' }}>{num}</Text>
-                          </View>
-                          <TouchableOpacity
-                            style={[styles.scoreInput, dynamicStyles.input, { flex: 1, height: 44, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderRadius: 8 }]}
-                            onPress={() => setShowTieBreakerSelector({ number: num as 1 | 2 })}
-                          >
-                            <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '700' }]}>{currentLabel}</Text>
-                            <Ionicons name="chevron-down" size={18} color="#8E8E93" />
-                          </TouchableOpacity>
+                <View style={{ gap: 14 }}>
+                  {/* Assegnazione Punti */}
+                  {isAdminOrOwner && (
+                    <View style={{ backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF', padding: 14, borderRadius: 14, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
+                      <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '800', marginBottom: 10 }]}>🏆 Assegnazione Punti</Text>
+                      <View style={{ flexDirection: 'row', gap: 15 }}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 12, fontWeight: '700', marginBottom: 4 }]}>Punti Vittoria</Text>
+                          <TextInput
+                            style={[styles.scoreInput, dynamicStyles.input, { height: 42, fontSize: 16, fontWeight: '800', textAlign: 'center', borderRadius: 8 }]}
+                            keyboardType="numeric"
+                            value={String(group?.points_win ?? 3)}
+                            onChangeText={(v) => handleUpdateGroupSettings({ points_win: parseInt(v) || 0 })}
+                          />
                         </View>
-                      );
-                    })}
+                        <View style={{ flex: 1 }}>
+                          <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 12, fontWeight: '700', marginBottom: 4 }]}>Punti Pareggio</Text>
+                          <TextInput
+                            style={[styles.scoreInput, dynamicStyles.input, { height: 42, fontSize: 16, fontWeight: '800', textAlign: 'center', borderRadius: 8 }]}
+                            keyboardType="numeric"
+                            value={String(group?.points_draw ?? 1)}
+                            onChangeText={(v) => handleUpdateGroupSettings({ points_draw: parseInt(v) || 0 })}
+                          />
+                        </View>
+                      </View>
+                    </View>
+                  )}
+
+                  {/* Criteri Parità Punti */}
+                  <View style={{ backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF', padding: 14, borderRadius: 14, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
+                    <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '800', marginBottom: 4 }]}>📊 Criteri Parità Punti (Ordine)</Text>
+                    <Text style={[dynamicStyles.subText, { fontSize: 11, marginBottom: 14 }]}>
+                      Stabilisci i criteri di spareggio in classifica a parità di punteggio.
+                    </Text>
+
+                    <View style={{ gap: 12 }}>
+                      {[1, 2].map((num) => {
+                        const currentId = num === 1 ? (group?.tie_breaker_1 || 'ratio') : (group?.tie_breaker_2 || 'incisivity');
+                        const options = [
+                          { id: 'ratio', label: 'Media Punti Partita' },
+                          { id: 'played', label: 'Partite Giocate' },
+                          { id: 'goals', label: 'Goal' },
+                          { id: 'assists', label: 'Assist' },
+                          { id: 'bonus', label: 'Bonus' },
+                          { id: 'incisivity', label: 'Incisività' },
+                        ];
+                        const currentLabel = options.find(o => o.id === currentId)?.label || 'Seleziona';
+
+                        return (
+                          <View key={num} style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                            <View style={{ width: 28, height: 28, borderRadius: 14, backgroundColor: '#007AFF', alignItems: 'center', justifyContent: 'center' }}>
+                              <Text style={{ color: '#FFF', fontSize: 13, fontWeight: '900' }}>{num}</Text>
+                            </View>
+                            <TouchableOpacity
+                              style={[styles.scoreInput, dynamicStyles.input, { flex: 1, height: 44, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderRadius: 8 }]}
+                              onPress={() => setShowTieBreakerSelector({ number: num as 1 | 2 })}
+                            >
+                              <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '700' }]}>{currentLabel}</Text>
+                              <Ionicons name="chevron-down" size={18} color="#8E8E93" />
+                            </TouchableOpacity>
+                          </View>
+                        );
+                      })}
+                    </View>
                   </View>
                 </View>
               )}
@@ -5517,28 +6709,42 @@ export default function GroupDetailScreen() {
                   </View>
                 </View>
               )}
-            </View>
+            </ScrollView>
 
             {/* Pulsanti di Navigazione Avanti / Indietro / Chiudi */}
             <View style={{ padding: 12, borderTopWidth: 1, borderTopColor: isDarkMode ? '#2C2C2E' : '#E5E5EA', backgroundColor: isDarkMode ? '#1C1C1E' : '#FFFFFF', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <TouchableOpacity
-                disabled={activeIndex === 0}
-                onPress={() => setCalcettoStepIndex(prev => Math.max(0, prev - 1))}
-                style={{
-                  flex: 1,
-                  height: 44,
-                  borderRadius: 12,
-                  backgroundColor: activeIndex === 0 ? (isDarkMode ? '#2C2C2E' : '#E5E5EA') : '#E040FB20',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  flexDirection: 'row',
-                  gap: 4,
-                  opacity: activeIndex === 0 ? 0.5 : 1,
-                }}
-              >
-                <Ionicons name="chevron-back" size={18} color={activeIndex === 0 ? '#8E8E93' : '#E040FB'} />
-                <Text style={{ fontSize: 13, fontWeight: '800', color: activeIndex === 0 ? '#8E8E93' : '#E040FB' }}>Indietro</Text>
-              </TouchableOpacity>
+              {activeIndex === 0 ? (
+                <TouchableOpacity
+                  onPress={() => setShowCalcettoSettingsModal(false)}
+                  style={{
+                    flex: 1,
+                    height: 44,
+                    borderRadius: 12,
+                    backgroundColor: isDarkMode ? '#2C2C2E' : '#E5E5EA',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: isDarkMode ? '#FFF' : '#1C1C1E' }}>Chiudi</Text>
+                </TouchableOpacity>
+              ) : (
+                <TouchableOpacity
+                  onPress={() => setCalcettoStepIndex(prev => Math.max(0, prev - 1))}
+                  style={{
+                    flex: 1,
+                    height: 44,
+                    borderRadius: 12,
+                    backgroundColor: '#E040FB20',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexDirection: 'row',
+                    gap: 4,
+                  }}
+                >
+                  <Ionicons name="chevron-back" size={18} color="#E040FB" />
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: '#E040FB' }}>Indietro</Text>
+                </TouchableOpacity>
+              )}
 
               {activeIndex < sections.length - 1 ? (
                 <TouchableOpacity
@@ -5579,6 +6785,364 @@ export default function GroupDetailScreen() {
     );
   };
 
+  const renderTournamentSettingsModal = () => {
+    if (!showTournamentSettingsModal) return null;
+
+    const sections = [
+      { id: 'format', label: 'Formato', icon: '⚽' },
+      { id: 'view', label: 'Visualizzazione', icon: '👁️' },
+      { id: 'tiebreakers', label: 'Punti', icon: '📊' },
+    ];
+
+    const activeIndex = Math.min(Math.max(0, tournamentStepIndex), sections.length - 1);
+    const activeSection = sections[activeIndex];
+
+    return (
+      <Modal visible={showTournamentSettingsModal} animationType="slide" transparent={true} onRequestClose={() => setShowTournamentSettingsModal(false)}>
+        <View style={styles.modalOverlay}>
+          <TouchableOpacity
+            style={StyleSheet.absoluteFill}
+            activeOpacity={1}
+            onPress={() => setShowTournamentSettingsModal(false)}
+          />
+          <View style={[styles.modalContent, dynamicStyles.modalContent, { height: 'auto', maxHeight: '92%', maxWidth: 420, paddingBottom: 0, overflow: 'hidden', flexDirection: 'column' }]}>
+            <View style={styles.modalHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.modalTitle, dynamicStyles.text]}>Gestione Torneo</Text>
+                <Text style={[dynamicStyles.subText, { fontSize: 11 }]}>Sezione {activeIndex + 1} di {sections.length}: {activeSection.label}</Text>
+              </View>
+              <TouchableOpacity onPress={() => setShowTournamentSettingsModal(false)} style={{ padding: 4 }}>
+                <Ionicons name="close-circle" size={26} color={isDarkMode ? "#AAA" : "#8E8E93"} />
+              </TouchableOpacity>
+            </View>
+
+            <View style={{ padding: 16 }}>
+              {/* Tab Rapidi per le sezioni */}
+              <View style={{ flexDirection: 'row', gap: 6, marginBottom: 16 }}>
+                {sections.map((sec, idx) => {
+                  const isSelected = idx === activeIndex;
+                  return (
+                    <TouchableOpacity
+                      key={sec.id}
+                      onPress={() => setTournamentStepIndex(idx)}
+                      style={{
+                        flex: 1,
+                        paddingVertical: 8,
+                        paddingHorizontal: 2,
+                        borderRadius: 10,
+                        backgroundColor: isSelected ? '#007AFF' : (isDarkMode ? '#2C2C2E' : '#F2F2F7'),
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        borderWidth: 1,
+                        borderColor: isSelected ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA'),
+                      }}
+                    >
+                      <Text style={{ fontSize: 14, marginBottom: 2 }}>{sec.icon}</Text>
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 10,
+                          fontWeight: '800',
+                          color: isSelected ? '#FFFFFF' : (isDarkMode ? '#AEAEB2' : '#636366'),
+                        }}
+                      >
+                        {sec.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {/* TAB 1: FORMATO TORNEO */}
+              {activeSection.id === 'format' && (
+                <View style={{ backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', gap: 14 }}>
+                  {/* 1. Numero Squadre */}
+                  <View>
+                    <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 13, marginBottom: 8 }]}>Numero Squadre</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                      <View style={[dynamicStyles.card, { flexDirection: 'row', alignItems: 'center', padding: 4, borderRadius: 10, borderWidth: 1 }]}>
+                        <TouchableOpacity
+                          onPress={() => {
+                            const newVal = Math.max(3, numTeams - 1);
+                            setNumTeams(newVal);
+                            const finalGroups = newVal < 6 ? 1 : numGroups;
+                            setNumGroups(finalGroups);
+                            handleUpdateGroupSettings({ num_teams: newVal, num_groups: finalGroups });
+                          }}
+                          style={{ width: 32, height: 32, borderRadius: 8, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
+                        >
+                          <Ionicons name="remove" size={20} color={isDarkMode ? "#FFF" : "#000"} />
+                        </TouchableOpacity>
+                        <Text style={[dynamicStyles.text, { fontSize: 18, fontWeight: '900', minWidth: 40, textAlign: 'center' }]}>{numTeams}</Text>
+                        <TouchableOpacity
+                          onPress={() => {
+                            const newVal = numTeams + 1;
+                            setNumTeams(newVal);
+                            handleUpdateGroupSettings({ num_teams: newVal });
+                          }}
+                          style={{ width: 32, height: 32, borderRadius: 8, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
+                        >
+                          <Ionicons name="add" size={20} color={isDarkMode ? "#FFF" : "#000"} />
+                        </TouchableOpacity>
+                      </View>
+                      <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '800', opacity: 0.7 }]}>Squadre Totali</Text>
+                    </View>
+                  </View>
+
+                  {/* 2. Numero Gironi */}
+                  <View>
+                    <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 13, marginBottom: 8 }]}>Numero Gironi</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                      <View style={[dynamicStyles.card, { flexDirection: 'row', alignItems: 'center', padding: 4, borderRadius: 10, borderWidth: 1 }]}>
+                        <TouchableOpacity
+                          onPress={() => {
+                            const newVal = Math.max(1, numGroups - 1);
+                            setNumGroups(newVal);
+                            handleUpdateGroupSettings({ num_groups: newVal });
+                          }}
+                          style={{ width: 32, height: 32, borderRadius: 8, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
+                        >
+                          <Ionicons name="remove" size={20} color={isDarkMode ? "#FFF" : "#000"} />
+                        </TouchableOpacity>
+                        <Text style={[dynamicStyles.text, { fontSize: 18, fontWeight: '900', minWidth: 40, textAlign: 'center' }]}>{numGroups}</Text>
+                        <TouchableOpacity
+                          onPress={() => {
+                            if (numTeams < 6 && numGroups >= 1) {
+                              Alert.alert("Torneo Sbilanciato", "Hai bisogno di almeno 6 squadre per creare 2 gironi.");
+                              return;
+                            }
+                            const newVal = numGroups + 1;
+                            setNumGroups(newVal);
+                            handleUpdateGroupSettings({ num_groups: newVal });
+                          }}
+                          style={{ width: 32, height: 32, borderRadius: 8, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
+                        >
+                          <Ionicons name="add" size={20} color={isDarkMode ? "#FFF" : "#000"} />
+                        </TouchableOpacity>
+                      </View>
+                      <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '800', opacity: 0.7 }]}>Gironi</Text>
+                    </View>
+                  </View>
+
+                  {/* 3. Giocatori per squadra */}
+                  <View>
+                    <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 13, marginBottom: 8 }]}>Giocatori per squadra</Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                      <View style={[dynamicStyles.card, { flexDirection: 'row', alignItems: 'center', padding: 4, borderRadius: 10, borderWidth: 1 }]}>
+                        <TouchableOpacity
+                          onPress={() => {
+                            const newVal = Math.max(1, matchType - 1);
+                            setMatchType(newVal);
+                            handleUpdateGroupSettings({ match_type: newVal });
+                          }}
+                          style={{ width: 32, height: 32, borderRadius: 8, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
+                        >
+                          <Ionicons name="remove" size={20} color={isDarkMode ? "#FFF" : "#000"} />
+                        </TouchableOpacity>
+                        <Text style={[dynamicStyles.text, { fontSize: 18, fontWeight: '900', minWidth: 40, textAlign: 'center' }]}>{matchType}</Text>
+                        <TouchableOpacity
+                          onPress={() => {
+                            const newVal = matchType + 1;
+                            setMatchType(newVal);
+                            handleUpdateGroupSettings({ match_type: newVal });
+                          }}
+                          style={{ width: 32, height: 32, borderRadius: 8, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
+                        >
+                          <Ionicons name="add" size={20} color={isDarkMode ? "#FFF" : "#000"} />
+                        </TouchableOpacity>
+                      </View>
+                      <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '800', opacity: 0.7 }]}>{matchType} vs {matchType}</Text>
+                    </View>
+                  </View>
+                </View>
+              )}
+
+              {/* TAB 2: VISUALIZZAZIONE & GIOCATORI */}
+              {activeSection.id === 'view' && (
+                <View style={{ backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF', padding: 16, borderRadius: 14, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', gap: 12 }}>
+                  {/* Importa Giocatori */}
+                  <View>
+                    <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 13, marginBottom: 8 }]}>Giocatori</Text>
+                    <TouchableOpacity
+                      onPress={() => {
+                        setShowTournamentSettingsModal(false);
+                        setShowImportPlayersModal(true);
+                      }}
+                      style={{ backgroundColor: isDarkMode ? '#3A3A3C' : '#FFF', borderRadius: 12, paddingVertical: 12, paddingHorizontal: 15, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderWidth: 1, borderColor: isDarkMode ? '#444' : '#E5E5EA' }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                        <Ionicons name="people-outline" size={20} color="#007AFF" />
+                        <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '700' }]}>Importa da altro gruppo</Text>
+                      </View>
+                      <Ionicons name="chevron-forward" size={18} color="#8E8E93" />
+                    </TouchableOpacity>
+                  </View>
+
+                  <View style={[styles.detailDivider, dynamicStyles.divider, { marginHorizontal: 0, opacity: 0.3 }]} />
+
+                  {/* Marcatori, Assist & Giocatori Nascosti */}
+                  <View style={{ gap: 10 }}>
+                    <View style={styles.bonusRow}>
+                      <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '600' }]}>Marcatori</Text>
+                      <Switch style={{ transform: [{ scale: 1.1 }] }} trackColor={{ false: '#767577', true: '#34C759' }} thumbColor="#FFF" value={group?.show_scorers} onValueChange={(v) => handleUpdateGroupSettings({ show_scorers: v })} />
+                    </View>
+                    <View style={styles.bonusRow}>
+                      <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '600' }]}>Assist</Text>
+                      <Switch style={{ transform: [{ scale: 1.1 }] }} trackColor={{ false: '#767577', true: '#34C759' }} thumbColor="#FFF" value={group?.show_assists} onValueChange={(v) => handleUpdateGroupSettings({ show_assists: v })} />
+                    </View>
+
+                    <View style={[styles.detailDivider, dynamicStyles.divider, { marginHorizontal: 0, opacity: 0.3 }]} />
+
+                    <View style={styles.bonusRow}>
+                      <View style={{ flex: 1, paddingRight: 10 }}>
+                        <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '600' }]}>🙈 Mostra Giocatori Nascosti</Text>
+                        <Text style={[dynamicStyles.subText, { fontSize: 10, marginTop: 1 }]}>Includi anche i giocatori nascosti nelle liste e classifiche</Text>
+                      </View>
+                      <Switch
+                        style={{ transform: [{ scale: 1.1 }] }}
+                        trackColor={{ false: '#767577', true: '#FF9500' }}
+                        thumbColor="#FFF"
+                        value={group?.show_hidden_players}
+                        onValueChange={(v) => handleUpdateGroupSettings({ show_hidden_players: v })}
+                      />
+                    </View>
+
+                    <View style={[styles.detailDivider, dynamicStyles.divider, { marginHorizontal: 0, opacity: 0.3 }]} />
+
+                    <View style={styles.bonusRow}>
+                      <View style={{ flex: 1, paddingRight: 10 }}>
+                        <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '600' }]}>🎂 Notifiche Compleanni</Text>
+                        <Text style={[dynamicStyles.subText, { fontSize: 10, marginTop: 1 }]}>Ricevi avvisi e promemoria per i compleanni dei giocatori</Text>
+                      </View>
+                      <Switch
+                        style={{ transform: [{ scale: 1.1 }] }}
+                        trackColor={{ false: '#767577', true: '#FF2D55' }}
+                        thumbColor="#FFF"
+                        value={group?.show_birthday_notifications !== false}
+                        onValueChange={(v) => handleUpdateGroupSettings({ show_birthday_notifications: v })}
+                      />
+                    </View>
+                  </View>
+                </View>
+              )}
+
+              {/* TAB 3: ASSEGNAZIONE PUNTI & CRITERI PARITA' */}
+              {activeSection.id === 'tiebreakers' && (
+                <View style={{ gap: 14 }}>
+                  {/* Assegnazione Punti */}
+                  {isAdminOrOwner && (
+                    <View style={{ backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF', padding: 14, borderRadius: 14, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
+                      <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '800', marginBottom: 10 }]}>🏆 Assegnazione Punti</Text>
+                      <View style={{ flexDirection: 'row', gap: 15 }}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 12, fontWeight: '700', marginBottom: 4 }]}>Punti Vittoria</Text>
+                          <TextInput
+                            style={[styles.scoreInput, dynamicStyles.input, { height: 42, fontSize: 16, fontWeight: '800', textAlign: 'center', borderRadius: 8 }]}
+                            keyboardType="numeric"
+                            value={String(group?.points_win ?? 3)}
+                            onChangeText={(v) => handleUpdateGroupSettings({ points_win: parseInt(v) || 0 })}
+                          />
+                        </View>
+                        <View style={{ flex: 1 }}>
+                          <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 12, fontWeight: '700', marginBottom: 4 }]}>Punti Pareggio</Text>
+                          <TextInput
+                            style={[styles.scoreInput, dynamicStyles.input, { height: 42, fontSize: 16, fontWeight: '800', textAlign: 'center', borderRadius: 8 }]}
+                            keyboardType="numeric"
+                            value={String(group?.points_draw ?? 1)}
+                            onChangeText={(v) => handleUpdateGroupSettings({ points_draw: parseInt(v) || 0 })}
+                          />
+                        </View>
+                      </View>
+                    </View>
+                  )}
+
+                  {/* Criteri Parità Punti (Ordine) */}
+                  <View style={{ backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF', padding: 14, borderRadius: 14, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA' }}>
+                    <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '800', marginBottom: 4 }]}>📊 Criteri Parità Punti (Ordine)</Text>
+                    <Text style={[dynamicStyles.subText, { fontSize: 11, marginBottom: 14 }]}>
+                      Stabilisci i criteri di spareggio in classifica a parità di punteggio.
+                    </Text>
+
+                    <View style={{ gap: 12 }}>
+                      {[1, 2].map((num) => {
+                        const currentId = num === 1 ? (group?.tournament_tie_breaker_1 || 'h2h') : (group?.tournament_tie_breaker_2 || 'dg');
+                        const options = [
+                          { id: 'h2h', label: 'Scontri Diretti' },
+                          { id: 'dg', label: 'Differenza Reti' },
+                          { id: 'gf', label: 'Goal Fatti' },
+                          { id: 'gs', label: 'Meno Goal Subiti' },
+                          { id: 'won', label: 'Vittorie Totali' },
+                        ];
+                        const currentLabel = options.find(o => o.id === currentId)?.label || 'Seleziona';
+
+                        return (
+                          <View key={num} style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                            <View style={{ width: 28, height: 28, borderRadius: 14, backgroundColor: '#007AFF', alignItems: 'center', justifyContent: 'center' }}>
+                              <Text style={{ color: '#FFF', fontSize: 13, fontWeight: '900' }}>{num}</Text>
+                            </View>
+                            <TouchableOpacity
+                              style={[styles.scoreInput, dynamicStyles.input, { flex: 1, height: 44, paddingHorizontal: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderRadius: 8 }]}
+                              onPress={() => setShowTieBreakerSelector({ num: num as 1 | 2, mode: 'tournament' })}
+                            >
+                              <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '700' }]}>{currentLabel}</Text>
+                              <Ionicons name="chevron-down" size={18} color="#8E8E93" />
+                            </TouchableOpacity>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  </View>
+                </View>
+              )}
+            </View>
+
+            {/* PULSANTI DI NAVIGAZIONE AVANTI / INDIETRO */}
+            <View style={{ padding: 12, borderTopWidth: 1, borderTopColor: isDarkMode ? '#2C2C2E' : '#E5E5EA', backgroundColor: isDarkMode ? '#1C1C1E' : '#FFFFFF', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+              <TouchableOpacity
+                disabled={activeIndex === 0}
+                onPress={() => setTournamentStepIndex(prev => Math.max(0, prev - 1))}
+                style={[
+                  styles.saveBtn,
+                  {
+                    flex: 1,
+                    height: 44,
+                    borderRadius: 12,
+                    backgroundColor: activeIndex === 0 ? (isDarkMode ? '#2C2C2E' : '#E5E5EA') : (isDarkMode ? '#3A3A3C' : '#E5E5EA'),
+                    opacity: activeIndex === 0 ? 0.4 : 1,
+                  }
+                ]}
+              >
+                <Text style={{ fontSize: 13, fontWeight: '800', color: isDarkMode ? '#FFF' : '#1C1C1E' }}>
+                  ‹ Indietro
+                </Text>
+              </TouchableOpacity>
+
+              {activeIndex < sections.length - 1 ? (
+                <TouchableOpacity
+                  onPress={() => setTournamentStepIndex(prev => Math.min(sections.length - 1, prev + 1))}
+                  style={[styles.saveBtn, { flex: 1.5, height: 44, borderRadius: 12, backgroundColor: '#007AFF' }]}
+                >
+                  <Text style={[styles.saveBtnText, { fontSize: 13 }]}>
+                    Successivo ›
+                  </Text>
+                </TouchableOpacity>
+              ) : (
+                <TouchableOpacity
+                  onPress={() => setShowTournamentSettingsModal(false)}
+                  style={[styles.saveBtn, { flex: 1.5, height: 44, borderRadius: 12, backgroundColor: '#34C759' }]}
+                >
+                  <Text style={[styles.saveBtnText, { fontSize: 13 }]}>
+                    Salva e Chiudi
+                  </Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          </View>
+        </View>
+      </Modal>
+    );
+  };
+
   const renderCareerSettingsModal = () => {
     return (
       <Modal visible={showCareerSettings} transparent animationType="slide">
@@ -5597,29 +7161,12 @@ export default function GroupDetailScreen() {
             <ScrollView showsVerticalScrollIndicator={true} style={{ paddingHorizontal: 15 }}>
               <View style={{ backgroundColor: isDarkMode ? '#1C1C1E' : '#F2F2F7', borderRadius: 16, padding: 12, gap: 12, marginBottom: 15 }}>
 
-                {/* Toggle Importazione */}
-                <View style={[styles.bonusRow, { marginBottom: 0 }]}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '700' }]}>Attiva Importazione</Text>
-                    <Text style={[dynamicStyles.subText, { fontSize: 11 }]}>Include goal/assist dei tornei.</Text>
-                  </View>
-                  <Switch
-                    style={{ transform: [{ scale: 1.0 }] }}
-                    trackColor={{ false: '#767577', true: '#5856D6' }}
-                    thumbColor="#FFF"
-                    value={group?.import_linked_data}
-                    onValueChange={(v) => handleUpdateGroupSettings({ import_linked_data: v })}
-                  />
-                </View>
-
-                <View style={[styles.detailDivider, dynamicStyles.divider, { marginHorizontal: 0, opacity: 0.2 }]} />
-
                 {/* Evoluzione Dinamica Forza (Stato di Forma) */}
                 <View style={[styles.bonusRow, { marginBottom: 0 }]}>
                   <View style={{ flex: 1, paddingRight: 10 }}>
                     <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '700' }]}>⚡ Evoluzione Dinamica Forza</Text>
                     <Text style={[dynamicStyles.subText, { fontSize: 10, marginTop: 2 }]}>
-                      Mostra trend di forma (🔥/📉) e varia il peso del giocatore (+/- 0.5) nella generazione squadre in base allo Spider.
+                      Mostra trend di forma (🔥/❄️) e varia il peso del giocatore (+/- 0.5) nella generazione squadre in base allo Spider.
                     </Text>
                   </View>
                   <Switch
@@ -5631,9 +7178,31 @@ export default function GroupDetailScreen() {
                   />
                 </View>
 
+                {group?.use_dynamic_form === true && (
+                  <View style={{ marginTop: 10, padding: 12, backgroundColor: isDarkMode ? '#2C2C2E' : '#F2F2F7', borderRadius: 12 }}>
+                    <Text style={[dynamicStyles.text, { fontSize: 12, fontWeight: '800' }]}>
+                      📅 Data Inizio Valutazione Forma
+                    </Text>
+                    <Text style={[dynamicStyles.subText, { fontSize: 10, marginTop: 2, marginBottom: 10 }]}>
+                      Solo le partite giocate da questa data in poi verranno conteggiate per determinare lo stato di forma (🔥/❄️).
+                    </Text>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '900', color: '#007AFF' }]}>
+                        {group?.dynamic_form_enabled_at
+                          ? new Date(group.dynamic_form_enabled_at).toLocaleDateString('it-IT', { day: '2-digit', month: '2-digit', year: 'numeric' })
+                          : 'Non impostata'}
+                      </Text>
+                      <TouchableOpacity
+                        onPress={() => setShowDynamicFormDatePicker(true)}
+                        style={{ backgroundColor: '#007AFF', paddingHorizontal: 14, paddingVertical: 8, borderRadius: 10 }}
+                      >
+                        <Text style={{ color: '#FFF', fontSize: 11, fontWeight: '900' }}>MODIFICA DATA</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                )}
+
                 <View style={[styles.detailDivider, dynamicStyles.divider, { marginHorizontal: 0, opacity: 0.2 }]} />
-
-
 
                 {/* Peso Partite */}
                 <View>
@@ -5741,35 +7310,65 @@ export default function GroupDetailScreen() {
                     </View>
                   </View>
 
-                  {/* Top Scorer e Top Assist */}
-                  <View style={{ flexDirection: 'row', gap: 10 }}>
-                    <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                      <View style={{ width: 28, height: 28, borderRadius: 14, backgroundColor: '#FF3B3020', alignItems: 'center', justifyContent: 'center' }}>
-                        <Ionicons name="football" size={16} color="#FF3B30" />
+                  {/* Top Scorer, Top Assist e Miglior Portiere */}
+                  <View style={{ flexDirection: 'row', gap: 6 }}>
+                    <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                      <View style={{ width: 26, height: 26, borderRadius: 13, backgroundColor: '#FF3B3020', alignItems: 'center', justifyContent: 'center' }}>
+                        <Ionicons name="football" size={14} color="#FF3B30" />
                       </View>
                       <TextInput
-                        style={[styles.scoreInput, dynamicStyles.input, { flex: 1, height: 34, fontSize: 14, fontWeight: '800', textAlign: 'center', borderRadius: 8, borderWidth: 1 }]}
+                        style={[styles.scoreInput, dynamicStyles.input, { flex: 1, height: 34, fontSize: 13, fontWeight: '800', textAlign: 'center', borderRadius: 8, borderWidth: 1 }]}
                         keyboardType="numeric"
                         placeholder="0"
                         value={String(group?.tournament_top_scorer_bonus || 0)}
                         onChangeText={(v) => handleUpdateGroupSettings({ tournament_top_scorer_bonus: parseInt(v) || 0 })}
                       />
-                      <Text style={[dynamicStyles.subText, { fontSize: 9 }]}>Marc.</Text>
+                      <Text style={[dynamicStyles.subText, { fontSize: 8 }]}>Marc.</Text>
                     </View>
-                    <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                      <View style={{ width: 28, height: 28, borderRadius: 14, backgroundColor: '#007AFF20', alignItems: 'center', justifyContent: 'center' }}>
-                        <Ionicons name="hand-right-outline" size={16} color="#007AFF" />
+                    <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                      <View style={{ width: 26, height: 26, borderRadius: 13, backgroundColor: '#34C75920', alignItems: 'center', justifyContent: 'center' }}>
+                        <Ionicons name="shield-checkmark" size={14} color="#34C759" />
                       </View>
                       <TextInput
-                        style={[styles.scoreInput, dynamicStyles.input, { flex: 1, height: 34, fontSize: 14, fontWeight: '800', textAlign: 'center', borderRadius: 8, borderWidth: 1 }]}
+                        style={[styles.scoreInput, dynamicStyles.input, { flex: 1, height: 34, fontSize: 13, fontWeight: '800', textAlign: 'center', borderRadius: 8, borderWidth: 1 }]}
                         keyboardType="numeric"
                         placeholder="0"
                         value={String(group?.tournament_top_assistant_bonus || 0)}
                         onChangeText={(v) => handleUpdateGroupSettings({ tournament_top_assistant_bonus: parseInt(v) || 0 })}
                       />
-                      <Text style={[dynamicStyles.subText, { fontSize: 9 }]}>Assist</Text>
+                      <Text style={[dynamicStyles.subText, { fontSize: 8 }]}>Assist</Text>
+                    </View>
+                    <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                      <View style={{ width: 26, height: 26, borderRadius: 13, backgroundColor: '#007AFF20', alignItems: 'center', justifyContent: 'center' }}>
+                        <Ionicons name="hand-right-outline" size={14} color="#007AFF" />
+                      </View>
+                      <TextInput
+                        style={[styles.scoreInput, dynamicStyles.input, { flex: 1, height: 34, fontSize: 13, fontWeight: '800', textAlign: 'center', borderRadius: 8, borderWidth: 1 }]}
+                        keyboardType="numeric"
+                        placeholder="0"
+                        value={String(group?.tournament_top_goalkeeper_bonus || 0)}
+                        onChangeText={(v) => handleUpdateGroupSettings({ tournament_top_goalkeeper_bonus: parseInt(v) || 0 })}
+                      />
+                      <Text style={[dynamicStyles.subText, { fontSize: 8 }]}>Portiere</Text>
                     </View>
                   </View>
+                </View>
+
+                <View style={[styles.detailDivider, dynamicStyles.divider, { marginHorizontal: 0, opacity: 0.2 }]} />
+
+                {/* Toggle Importazione */}
+                <View style={[styles.bonusRow, { marginBottom: 0 }]}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '700' }]}>Attiva Importazione</Text>
+                    <Text style={[dynamicStyles.subText, { fontSize: 11 }]}>Include goal/assist dei tornei.</Text>
+                  </View>
+                  <Switch
+                    style={{ transform: [{ scale: 1.0 }] }}
+                    trackColor={{ false: '#767577', true: '#5856D6' }}
+                    thumbColor="#FFF"
+                    value={group?.import_linked_data}
+                    onValueChange={(v) => handleUpdateGroupSettings({ import_linked_data: v })}
+                  />
                 </View>
 
                 <View style={[styles.detailDivider, dynamicStyles.divider, { marginHorizontal: 0, opacity: 0.2 }]} />
@@ -5816,6 +7415,186 @@ export default function GroupDetailScreen() {
                 <Text style={[styles.saveBtnText, { fontSize: 15 }]}>SALVA E CHIUDI</Text>
               </TouchableOpacity>
             </ScrollView>
+          </View>
+        </View>
+      </Modal>
+    );
+  };
+
+  const renderDynamicFormDateModal = () => {
+    if (!showDynamicFormDatePicker) return null;
+
+    if (Platform.OS !== 'web') {
+      const initialDate = group?.dynamic_form_enabled_at
+        ? new Date(group.dynamic_form_enabled_at)
+        : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+      return (
+        <DateTimePicker
+          value={isNaN(initialDate.getTime()) ? new Date() : initialDate}
+          mode="date"
+          display="default"
+          onChange={(event, selectedDate) => {
+            setShowDynamicFormDatePicker(false);
+            if (selectedDate) {
+              handleUpdateGroupSettings({
+                use_dynamic_form: true,
+                dynamic_form_enabled_at: selectedDate.toISOString()
+              });
+            }
+          }}
+        />
+      );
+    }
+
+    // Web Custom Date Picker Modal
+    const currentValStr = group?.dynamic_form_enabled_at
+      ? new Date(group.dynamic_form_enabled_at).toISOString().split('T')[0]
+      : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+
+    return (
+      <Modal visible={true} transparent animationType="fade" onRequestClose={() => setShowDynamicFormDatePicker(false)}>
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalContent, dynamicStyles.modalContent, { width: 320, padding: 20 }]}>
+            <Text style={[styles.modalTitle, dynamicStyles.text, { fontSize: 16, marginBottom: 5 }]}>📅 Data Inizio Valutazione</Text>
+            <Text style={[dynamicStyles.subText, { fontSize: 11, marginBottom: 15 }]}>
+              Seleziona la data da cui conteggiare le partite per la forma dinamica:
+            </Text>
+
+            <TextInput
+              style={[styles.scoreInput, dynamicStyles.input, { width: '100%', height: 40, fontSize: 14, fontWeight: '700', textAlign: 'center', marginBottom: 15, borderRadius: 8, borderWidth: 1 }]}
+              placeholder="YYYY-MM-DD"
+              defaultValue={tempCustomDateStr || currentValStr}
+              onChangeText={(txt) => setTempCustomDateStr(txt)}
+            />
+
+            {/* Quick Presets */}
+            <View style={{ gap: 8, marginBottom: 15 }}>
+              <TouchableOpacity
+                onPress={() => {
+                  const d = new Date();
+                  d.setDate(d.getDate() - 30);
+                  handleUpdateGroupSettings({ use_dynamic_form: true, dynamic_form_enabled_at: d.toISOString() });
+                  setShowDynamicFormDatePicker(false);
+                }}
+                style={{ backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', paddingVertical: 8, borderRadius: 8, alignItems: 'center' }}
+              >
+                <Text style={[dynamicStyles.text, { fontSize: 11, fontWeight: '700' }]}>⚡ 30 Giorni Fa</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => {
+                  const d = new Date('2026-10-01T00:00:00.000Z');
+                  handleUpdateGroupSettings({ use_dynamic_form: true, dynamic_form_enabled_at: d.toISOString() });
+                  setShowDynamicFormDatePicker(false);
+                }}
+                style={{ backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', paddingVertical: 8, borderRadius: 8, alignItems: 'center' }}
+              >
+                <Text style={[dynamicStyles.text, { fontSize: 11, fontWeight: '700' }]}>🍂 Inizio Ottobre (01/10/2026)</Text>
+              </TouchableOpacity>
+            </View>
+
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <TouchableOpacity
+                onPress={() => setShowDynamicFormDatePicker(false)}
+                style={{ flex: 1, backgroundColor: isDarkMode ? '#444' : '#CCC', paddingVertical: 10, borderRadius: 10, alignItems: 'center' }}
+              >
+                <Text style={{ fontWeight: '800', color: '#FFF' }}>ANNULLA</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => {
+                  const parsed = new Date(tempCustomDateStr || currentValStr);
+                  if (!isNaN(parsed.getTime())) {
+                    handleUpdateGroupSettings({ use_dynamic_form: true, dynamic_form_enabled_at: parsed.toISOString() });
+                  }
+                  setShowDynamicFormDatePicker(false);
+                }}
+                style={{ flex: 1, backgroundColor: '#007AFF', paddingVertical: 10, borderRadius: 10, alignItems: 'center' }}
+              >
+                <Text style={{ fontWeight: '800', color: '#FFF' }}>CONFERMA</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+    );
+  };
+
+  const renderStandingsDatePickerModal = () => {
+    const isPickingStart = showStandingsStartDatePicker;
+    const isPickingEnd = showStandingsEndDatePicker;
+    if (!isPickingStart && !isPickingEnd) return null;
+
+    if (Platform.OS !== 'web') {
+      const activeValue = isPickingStart
+        ? (standingsStartDate || new Date())
+        : (standingsEndDate || new Date());
+
+      return (
+        <DateTimePicker
+          value={isNaN(activeValue.getTime()) ? new Date() : activeValue}
+          mode="date"
+          display="default"
+          onChange={(event, selectedDate) => {
+            if (isPickingStart) {
+              setShowStandingsStartDatePicker(false);
+              if (selectedDate) setStandingsStartDate(selectedDate);
+            } else {
+              setShowStandingsEndDatePicker(false);
+              if (selectedDate) setStandingsEndDate(selectedDate);
+            }
+          }}
+        />
+      );
+    }
+
+    // Web Custom Date Picker Modal
+    const activeValueStr = isPickingStart
+      ? (standingsStartDate ? standingsStartDate.toISOString().split('T')[0] : '')
+      : (standingsEndDate ? standingsEndDate.toISOString().split('T')[0] : '');
+
+    return (
+      <Modal visible={true} transparent animationType="fade" onRequestClose={() => { setShowStandingsStartDatePicker(false); setShowStandingsEndDatePicker(false); }}>
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalContent, dynamicStyles.modalContent, { width: 320, padding: 20 }]}>
+            <Text style={[styles.modalTitle, dynamicStyles.text, { fontSize: 16, marginBottom: 5 }]}>
+              {isPickingStart ? '📅 Data Inizio Classifica' : '📅 Data Fine Classifica'}
+            </Text>
+            <Text style={[dynamicStyles.subText, { fontSize: 11, marginBottom: 15 }]}>
+              Inserisci la data in formato YYYY-MM-DD:
+            </Text>
+
+            <TextInput
+              style={[styles.scoreInput, dynamicStyles.input, { width: '100%', height: 40, fontSize: 14, fontWeight: '700', textAlign: 'center', marginBottom: 15, borderRadius: 8, borderWidth: 1 }]}
+              placeholder="YYYY-MM-DD (es. 2026-06-01)"
+              defaultValue={tempStandingsDateStr || activeValueStr}
+              onChangeText={(txt) => setTempStandingsDateStr(txt)}
+            />
+
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <TouchableOpacity
+                onPress={() => {
+                  setShowStandingsStartDatePicker(false);
+                  setShowStandingsEndDatePicker(false);
+                }}
+                style={{ flex: 1, backgroundColor: isDarkMode ? '#444' : '#CCC', paddingVertical: 10, borderRadius: 10, alignItems: 'center' }}
+              >
+                <Text style={{ fontWeight: '800', color: '#FFF' }}>ANNULLA</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => {
+                  const parsed = new Date(tempStandingsDateStr || activeValueStr);
+                  if (!isNaN(parsed.getTime())) {
+                    if (isPickingStart) setStandingsStartDate(parsed);
+                    else setStandingsEndDate(parsed);
+                  }
+                  setShowStandingsStartDatePicker(false);
+                  setShowStandingsEndDatePicker(false);
+                  setTempStandingsDateStr('');
+                }}
+                style={{ flex: 1, backgroundColor: '#007AFF', paddingVertical: 10, borderRadius: 10, alignItems: 'center' }}
+              >
+                <Text style={{ fontWeight: '800', color: '#FFF' }}>CONFERMA</Text>
+              </TouchableOpacity>
+            </View>
           </View>
         </View>
       </Modal>
@@ -5988,74 +7767,295 @@ export default function GroupDetailScreen() {
   };
 
 
-  const renderPodium = () => {
-    const final = matches.find(m => m.match_phase === 'final');
-    const thirdPlace = matches.find(m => m.match_phase === 'third_place');
+  const getTournamentFinalRankings = () => {
+    const final = matches.find(m =>
+      m.status === 'played' && (
+        m.match_phase === 'final' ||
+        (m.description?.toLowerCase().includes('finale') && !m.description?.toLowerCase().includes('semi') && !m.description?.toLowerCase().includes('3°')) ||
+        (m.match_phase !== 'group' && m.team_a_placeholder?.startsWith('W-I') && m.team_b_placeholder?.startsWith('W-I'))
+      )
+    );
+    const thirdPlaceMatch = matches.find(m =>
+      m.status === 'played' && (
+        m.match_phase === 'third_place' ||
+        m.description?.toLowerCase().includes('3°') ||
+        m.description?.toLowerCase().includes('terzo')
+      )
+    );
+    const semiMatches = matches.filter(m =>
+      m.status === 'played' && (
+        m.match_phase === 'semifinal' ||
+        (m.description?.toLowerCase().includes('semi') && !m.description?.toLowerCase().includes('finalissim'))
+      )
+    );
 
-    if (!final || final.status !== 'played') return null;
+    // Mappa di tutte le squadre del torneo
+    const allTeamNames = Array.from(new Set(matches.flatMap(m => {
+      const names: string[] = [];
+      const infoA = getResolvedTeamInfo(m, 'a');
+      const infoB = getResolvedTeamInfo(m, 'b');
+      if (infoA.name && !infoA.name.toLowerCase().startsWith('vincitore') && !infoA.name.toLowerCase().startsWith('squadra')) names.push(infoA.name);
+      if (infoB.name && !infoB.name.toLowerCase().startsWith('vincitore') && !infoB.name.toLowerCase().startsWith('squadra')) names.push(infoB.name);
+      if (m.team_a_name && !m.team_a_name.toLowerCase().startsWith('vincitore') && !m.team_a_name.toLowerCase().startsWith('squadra')) names.push(m.team_a_name);
+      if (m.team_b_name && !m.team_b_name.toLowerCase().startsWith('vincitore') && !m.team_b_name.toLowerCase().startsWith('squadra')) names.push(m.team_b_name);
+      return names;
+    }))).filter(Boolean);
 
-    const podium: any[] = [];
-    // 1° e 2° posto
-    const sA = Number(final.team_a_score || 0), sB = Number(final.team_b_score || 0);
-    const pA = Number(final.team_a_penalties || 0), pB = Number(final.team_b_penalties || 0);
-    const aWins = sA > sB || (sA === sB && pA > pB);
+    // Calcolo statistiche girone per le discriminanti in caso di parità
+    const teamGroupStats: Record<string, { points: number, gf: number, dg: number, color: string, logo?: string, players: Player[] }> = {};
 
-    podium.push({ pos: 1, name: aWins ? final.team_a_name : final.team_b_name, color: aWins ? final.team_a_color : final.team_b_color, logo: aWins ? final.team_a_logo : final.team_b_logo, icon: 'ribbon', iconColor: '#FFD60A' });
-    podium.push({ pos: 2, name: aWins ? final.team_b_name : final.team_a_name, color: aWins ? final.team_b_color : final.team_a_color, logo: aWins ? final.team_b_logo : final.team_a_logo, icon: 'ribbon', iconColor: '#C0C0C0' });
+    allTeamNames.forEach(name => {
+      const teamPlayers = getTeamPlayersByName(name);
+      const teamMatch = matches.find(m => m.team_a_name === name || m.team_b_name === name);
+      const isA = teamMatch?.team_a_name === name;
+      const color = (isA ? teamMatch?.team_a_color : teamMatch?.team_b_color) || 'Grigia';
+      const logo = isA ? teamMatch?.team_a_logo : teamMatch?.team_b_logo;
 
-    // 3° e 4° posto
-    if (thirdPlace && thirdPlace.status === 'played') {
-      const tsA = Number(thirdPlace.team_a_score || 0), tsB = Number(thirdPlace.team_b_score || 0);
-      const tpA = Number(thirdPlace.team_a_penalties || 0), tpB = Number(thirdPlace.team_b_penalties || 0);
+      teamGroupStats[name] = { points: 0, gf: 0, dg: 0, color, logo, players: teamPlayers };
+    });
+
+    const gironeMatches = matches.filter(m => (!m.match_phase || m.match_phase === 'group') && m.status === 'played');
+    gironeMatches.forEach(m => {
+      const sA = teamGroupStats[m.team_a_name];
+      const sB = teamGroupStats[m.team_b_name];
+      if (sA && sB) {
+        sA.gf += (m.team_a_score || 0); sA.dg += (m.team_a_score || 0) - (m.team_b_score || 0);
+        sB.gf += (m.team_b_score || 0); sB.dg += (m.team_b_score || 0) - (m.team_a_score || 0);
+        if (m.team_a_score > m.team_b_score) sA.points += (group?.points_win ?? 3);
+        else if (m.team_b_score > m.team_a_score) sB.points += (group?.points_win ?? 3);
+        else { sA.points += (group?.points_draw ?? 1); sB.points += (group?.points_draw ?? 1); }
+      }
+    });
+
+    const rankedList: { pos: number; name: string; label: string; color: string; logo?: string; icon: string; iconColor: string; players: Player[]; isWinner?: boolean }[] = [];
+    const usedTeams = new Set<string>();
+
+    // 1° e 2° Posto (dalla Finale)
+    if (final && final.status === 'played') {
+      const sA = Number(final.team_a_score || 0), sB = Number(final.team_b_score || 0);
+      const pA = Number(final.team_a_penalties || 0), pB = Number(final.team_b_penalties || 0);
+      const aWins = sA > sB || (sA === sB && pA > pB);
+
+      const infoWinner = getResolvedTeamInfo(final, aWins ? 'a' : 'b');
+      const infoRunnerUp = getResolvedTeamInfo(final, aWins ? 'b' : 'a');
+
+      const winnerName = infoWinner.name || (aWins ? final.team_a_name : final.team_b_name);
+      const runnerUpName = infoRunnerUp.name || (aWins ? final.team_b_name : final.team_a_name);
+
+      const winnerStats = teamGroupStats[winnerName] || { color: infoWinner.color, logo: infoWinner.logo, players: getTeamPlayersByName(winnerName) };
+      const runnerUpStats = teamGroupStats[runnerUpName] || { color: infoRunnerUp.color, logo: infoRunnerUp.logo, players: getTeamPlayersByName(runnerUpName) };
+
+      rankedList.push({
+        pos: 1,
+        name: winnerName,
+        label: 'CAMPIONE TORNEO',
+        color: winnerStats.color,
+        logo: winnerStats.logo,
+        icon: 'trophy',
+        iconColor: '#FFD60A',
+        players: winnerStats.players,
+        isWinner: true
+      });
+      usedTeams.add(winnerName.trim().toLowerCase());
+
+      rankedList.push({
+        pos: 2,
+        name: runnerUpName,
+        label: '2° CLASSIFICATA (VICE CAMPIONE)',
+        color: runnerUpStats.color,
+        logo: runnerUpStats.logo,
+        icon: 'ribbon',
+        iconColor: '#C0C0C0',
+        players: runnerUpStats.players
+      });
+      usedTeams.add(runnerUpName.trim().toLowerCase());
+    }
+
+    // 3° e 4° Posto
+    if (thirdPlaceMatch && thirdPlaceMatch.status === 'played') {
+      const tsA = Number(thirdPlaceMatch.team_a_score || 0), tsB = Number(thirdPlaceMatch.team_b_score || 0);
+      const tpA = Number(thirdPlaceMatch.team_a_penalties || 0), tpB = Number(thirdPlaceMatch.team_b_penalties || 0);
       const taWins = tsA > tsB || (tsA === tsB && tpA > tpB);
 
-      podium.push({ pos: 3, name: taWins ? thirdPlace.team_a_name : thirdPlace.team_b_name, color: taWins ? thirdPlace.team_a_color : thirdPlace.team_b_color, logo: taWins ? thirdPlace.team_a_logo : thirdPlace.team_b_logo, icon: 'ribbon', iconColor: '#CD7F32' });
-      podium.push({ pos: 4, name: taWins ? thirdPlace.team_b_name : thirdPlace.team_a_name, color: taWins ? thirdPlace.team_b_color : thirdPlace.team_a_color, logo: taWins ? thirdPlace.team_b_logo : thirdPlace.team_a_logo, icon: 'medal-outline', iconColor: '#8E8E93' });
+      const thirdInfo = getResolvedTeamInfo(thirdPlaceMatch, taWins ? 'a' : 'b');
+      const fourthInfo = getResolvedTeamInfo(thirdPlaceMatch, taWins ? 'b' : 'a');
+
+      const thirdName = thirdInfo.name || (taWins ? thirdPlaceMatch.team_a_name : thirdPlaceMatch.team_b_name);
+      const fourthName = fourthInfo.name || (taWins ? thirdPlaceMatch.team_b_name : thirdPlaceMatch.team_a_name);
+
+      if (thirdName && !usedTeams.has(thirdName.trim().toLowerCase())) {
+        const stats = teamGroupStats[thirdName] || { color: thirdInfo.color, logo: thirdInfo.logo, players: getTeamPlayersByName(thirdName) };
+        rankedList.push({ pos: 3, name: thirdName, label: '3° CLASSIFICATA', color: stats.color, logo: stats.logo, icon: 'medal', iconColor: '#CD7F32', players: stats.players });
+        usedTeams.add(thirdName.trim().toLowerCase());
+      }
+      if (fourthName && !usedTeams.has(fourthName.trim().toLowerCase())) {
+        const stats = teamGroupStats[fourthName] || { color: fourthInfo.color, logo: fourthInfo.logo, players: getTeamPlayersByName(fourthName) };
+        rankedList.push({ pos: 4, name: fourthName, label: '4° CLASSIFICATA', color: stats.color, logo: stats.logo, icon: 'medal-outline', iconColor: '#8E8E93', players: stats.players });
+        usedTeams.add(fourthName.trim().toLowerCase());
+      }
     } else {
-      // Fallback manuale
-      if (group?.tournament_3rd_team_name) {
+      if (group?.tournament_3rd_team_name && !usedTeams.has(group.tournament_3rd_team_name.trim().toLowerCase())) {
         const tName = group.tournament_3rd_team_name;
-        const m = matches.find(x => x.team_a_name === tName || x.team_b_name === tName);
-        const isA = m?.team_a_name === tName;
-        podium.push({ pos: 3, name: tName, color: (isA ? m?.team_a_color : m?.team_b_color) || 'Grigia', logo: isA ? m?.team_a_logo : m?.team_b_logo, icon: 'ribbon', iconColor: '#CD7F32' });
+        const stats = teamGroupStats[tName] || { color: 'Grigia', players: getTeamPlayersByName(tName) };
+        rankedList.push({ pos: 3, name: tName, label: '3° CLASSIFICATA', color: stats.color, logo: stats.logo, icon: 'medal', iconColor: '#CD7F32', players: stats.players });
+        usedTeams.add(tName.trim().toLowerCase());
       }
-      if (group?.tournament_4th_team_name) {
+      if (group?.tournament_4th_team_name && !usedTeams.has(group.tournament_4th_team_name.trim().toLowerCase())) {
         const tName = group.tournament_4th_team_name;
-        const m = matches.find(x => x.team_a_name === tName || x.team_b_name === tName);
-        const isA = m?.team_a_name === tName;
-        podium.push({ pos: 4, name: tName, color: (isA ? m?.team_a_color : m?.team_b_color) || 'Grigia', logo: isA ? m?.team_a_logo : m?.team_b_logo, icon: 'medal-outline', iconColor: '#8E8E93' });
+        const stats = teamGroupStats[tName] || { color: 'Grigia', players: getTeamPlayersByName(tName) };
+        rankedList.push({ pos: 4, name: tName, label: '4° CLASSIFICATA', color: stats.color, logo: stats.logo, icon: 'medal-outline', iconColor: '#8E8E93', players: stats.players });
+        usedTeams.add(tName.trim().toLowerCase());
       }
+
+      // Ordiniamo i perdenti delle semifinali in base ai punti nel girone
+      const semiLosers: string[] = [];
+      semiMatches.forEach(m => {
+        const sA = Number(m.team_a_score || 0), sB = Number(m.team_b_score || 0);
+        const pA = Number(m.team_a_penalties || 0), pB = Number(m.team_b_penalties || 0);
+        const aWins = sA > sB || (sA === sB && pA > pB);
+        const loserInfo = getResolvedTeamInfo(m, aWins ? 'b' : 'a');
+        const loserName = loserInfo.name || (aWins ? m.team_b_name : m.team_a_name);
+        if (loserName && !usedTeams.has(loserName.trim().toLowerCase()) && !loserName.toLowerCase().startsWith('vincitore') && !loserName.toLowerCase().startsWith('squadra')) {
+          if (!semiLosers.includes(loserName)) semiLosers.push(loserName);
+        }
+      });
+
+      semiLosers.sort((a, b) => {
+        const stA = teamGroupStats[a] || { points: 0, dg: 0, gf: 0 };
+        const stB = teamGroupStats[b] || { points: 0, dg: 0, gf: 0 };
+        return stB.points - stA.points || stB.dg - stA.dg || stB.gf - stA.gf;
+      });
+
+      semiLosers.forEach((tName) => {
+        const stats = teamGroupStats[tName] || { color: 'Grigia', players: getTeamPlayersByName(tName) };
+        const currentPos = rankedList.length + 1;
+        const iconColor = currentPos === 3 ? '#CD7F32' : '#8E8E93';
+        rankedList.push({
+          pos: currentPos,
+          name: tName,
+          label: `${currentPos}° CLASSIFICATA (ELIMINATA IN SEMIFINALE)`,
+          color: stats.color,
+          logo: stats.logo,
+          icon: currentPos === 3 ? 'medal' : 'medal-outline',
+          iconColor,
+          players: stats.players
+        });
+        usedTeams.add(tName.trim().toLowerCase());
+      });
     }
+
+    // Squadre rimanenti (eliminate nei quarti o gironi)
+    const remainingTeams = allTeamNames.filter(t => !usedTeams.has(t.trim().toLowerCase()));
+    remainingTeams.sort((a, b) => {
+      const stA = teamGroupStats[a] || { points: 0, dg: 0, gf: 0 };
+      const stB = teamGroupStats[b] || { points: 0, dg: 0, gf: 0 };
+      return stB.points - stA.points || stB.dg - stA.dg || stB.gf - stA.gf;
+    });
+
+    remainingTeams.forEach((tName) => {
+      const stats = teamGroupStats[tName] || { color: 'Grigia', players: getTeamPlayersByName(tName) };
+      const currentPos = rankedList.length + 1;
+      const isLast = currentPos === allTeamNames.length;
+      rankedList.push({
+        pos: currentPos,
+        name: tName,
+        label: isLast ? `${currentPos}° CLASSIFICATA (ULTIMA)` : `${currentPos}° CLASSIFICATA`,
+        color: stats.color,
+        logo: stats.logo,
+        icon: 'shirt-outline',
+        iconColor: '#8E8E93',
+        players: stats.players
+      });
+      usedTeams.add(tName.trim().toLowerCase());
+    });
+
+    return rankedList;
+  };
+
+  const renderPodium = () => {
+    const rankings = getTournamentFinalRankings();
+    if (rankings.length === 0) return null;
+
+    const winnerTeam = rankings.find(r => r.pos === 1);
 
     return (
       <View style={{ paddingHorizontal: 16, marginBottom: 20 }}>
-        <View style={[dynamicStyles.card, { borderRadius: 20, padding: 15, borderWidth: 2, borderColor: '#FFD60A40' }]}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 15 }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-              <Ionicons name="trophy" size={24} color="#FFD60A" />
-              <Text style={[dynamicStyles.text, { fontSize: 18, fontWeight: '900' }]}>PODIO FINALE</Text>
+        <View style={[dynamicStyles.card, { borderRadius: 24, padding: 16, borderWidth: 2, borderColor: '#FFD60A60', elevation: 4 }]}>
+
+          {/* Header Card */}
+          <View style={{ marginBottom: 16 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <View style={{ width: 32, height: 32, borderRadius: 16, backgroundColor: '#FFD60A20', justifyContent: 'center', alignItems: 'center' }}>
+                  <Ionicons name="trophy" size={20} color="#FFD60A" />
+                </View>
+                <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '900', letterSpacing: 0.5 }]}>
+                  GRADUATORIA FINALE TORNEO
+                </Text>
+              </View>
+
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                {isAdminOrOwner && (
+                  <TouchableOpacity
+                    onPress={() => setShowPodiumSelector('3rd')}
+                    style={{ backgroundColor: '#007AFF15', paddingHorizontal: 8, paddingVertical: 5, borderRadius: 8 }}
+                  >
+                     <Text style={{ color: '#007AFF', fontSize: 10, fontWeight: '800' }}>EDIT 3°/4°</Text>
+                  </TouchableOpacity>
+                )}
+                <TouchableOpacity
+                  onPress={handleSharePodium}
+                  style={{ backgroundColor: '#34C759', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, flexDirection: 'row', alignItems: 'center', gap: 4 }}
+                >
+                  <Ionicons name="share-social" size={14} color="#FFF" />
+                  <Text style={{ color: '#FFF', fontSize: 11, fontWeight: '900' }}>CONDIVIDI</Text>
+                </TouchableOpacity>
+              </View>
             </View>
-            {isAdminOrOwner && (
-              <TouchableOpacity
-                onPress={() => setShowPodiumSelector('3rd')}
-                style={{ backgroundColor: '#007AFF20', paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8 }}
-              >
-                 <Text style={{ color: '#007AFF', fontSize: 11, fontWeight: '800' }}>EDIT 3°/4°</Text>
-              </TouchableOpacity>
+
+            {winnerTeam && (
+              <Text style={[dynamicStyles.subText, { fontSize: 11, fontWeight: '700', marginTop: 4, marginLeft: 40 }]}>
+                Vincitore: {winnerTeam.name}
+              </Text>
             )}
           </View>
-          {podium.map((team, idx) => (
-            <View key={idx} style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 8, borderBottomWidth: idx < podium.length - 1 ? 0.5 : 0, borderBottomColor: dynamicStyles.divider.backgroundColor }}>
-              <View style={{ width: 30, alignItems: 'center' }}>
-                <Ionicons name={team.icon as any} size={22} color={team.iconColor} />
+
+          {rankings.map((team, idx) => {
+            const jerseyHex = getJerseyHex(team.color);
+            return (
+              <View
+                key={idx}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  paddingVertical: 10,
+                  borderBottomWidth: idx < rankings.length - 1 ? 0.5 : 0,
+                  borderBottomColor: dynamicStyles.divider.backgroundColor
+                }}
+              >
+                <View style={{ width: 30, alignItems: 'center' }}>
+                  <Ionicons name={team.icon as any} size={22} color={team.iconColor} />
+                </View>
+
+                <Text style={[dynamicStyles.text, { width: 26, fontSize: 15, fontWeight: '900', marginLeft: 4, color: team.iconColor }]}>
+                  {team.pos}°
+                </Text>
+
+                <View style={{ width: 32, height: 32, borderRadius: 16, borderWidth: 2, borderColor: jerseyHex, overflow: 'hidden', backgroundColor: '#FFF', marginHorizontal: 10, justifyContent: 'center', alignItems: 'center' }}>
+                  {team.logo ? <Image source={{ uri: team.logo }} style={{ width: '100%', height: '100%' }} resizeMode="contain" /> : <Ionicons name="shirt" size={18} color={jerseyHex} />}
+                </View>
+
+                <View style={{ flex: 1 }}>
+                  <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '800' }]} numberOfLines={1}>
+                    {team.name.toUpperCase()}
+                  </Text>
+                  <Text style={{ fontSize: 10, color: team.iconColor, fontWeight: '700' }}>
+                    {team.label}
+                  </Text>
+                </View>
               </View>
-              <Text style={[dynamicStyles.text, { width: 25, fontSize: 16, fontWeight: '900', marginLeft: 5 }]}>{team.pos}°</Text>
-              <View style={{ width: 30, height: 30, borderRadius: 15, borderWidth: 1.5, borderColor: getJerseyHex(team.color), overflow: 'hidden', backgroundColor: '#FFF', marginHorizontal: 10, justifyContent: 'center', alignItems: 'center' }}>
-                {team.logo ? <Image source={{ uri: team.logo }} style={{ width: '100%', height: '100%' }} /> : <Ionicons name="shirt" size={18} color={getJerseyHex(team.color)} />}
-              </View>
-              <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '800', flex: 1 }]} numberOfLines={1}>{team.name.toUpperCase()}</Text>
-            </View>
-          ))}
+            );
+          })}
         </View>
       </View>
     );
@@ -6063,7 +8063,28 @@ export default function GroupDetailScreen() {
 
   const renderPodiumSelectorModal = () => {
     if (!showPodiumSelector) return null;
-    const allTournamentTeams = Array.from(new Set(matches.flatMap(m => [m.team_a_name, m.team_b_name]))).filter(Boolean).sort();
+
+    // Troviamo tutti i nomi reali e puliti delle squadre del torneo (risolvendo eventuali placeholder)
+    const allTournamentTeams = Array.from(new Set(
+      matches.flatMap(m => {
+        const infoA = getResolvedTeamInfo(m, 'a');
+        const infoB = getResolvedTeamInfo(m, 'b');
+        const names: string[] = [];
+        if (infoA.name && !infoA.name.toLowerCase().startsWith('vincitore') && !infoA.name.toLowerCase().startsWith('squadra') && !infoA.name.toLowerCase().includes('-g')) {
+          names.push(infoA.name);
+        }
+        if (infoB.name && !infoB.name.toLowerCase().startsWith('vincitore') && !infoB.name.toLowerCase().startsWith('squadra') && !infoB.name.toLowerCase().includes('-g')) {
+          names.push(infoB.name);
+        }
+        if (m.team_a_name && !m.team_a_name.toLowerCase().startsWith('vincitore') && !m.team_a_name.toLowerCase().startsWith('squadra') && !m.team_a_name.toLowerCase().includes('-g')) {
+          names.push(m.team_a_name);
+        }
+        if (m.team_b_name && !m.team_b_name.toLowerCase().startsWith('vincitore') && !m.team_b_name.toLowerCase().startsWith('squadra') && !m.team_b_name.toLowerCase().includes('-g')) {
+          names.push(m.team_b_name);
+        }
+        return names;
+      })
+    )).sort((a, b) => a.localeCompare(b, 'it', { sensitivity: 'base' }));
 
     return (
       <Modal visible={true} transparent animationType="fade">
@@ -6071,32 +8092,61 @@ export default function GroupDetailScreen() {
           <TouchableWithoutFeedback onPress={() => setShowPodiumSelector(null)}>
             <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }} />
           </TouchableWithoutFeedback>
-          <View style={[styles.modalContent, dynamicStyles.modalContent, { height: '60%' }]}>
+          <View style={[styles.modalContent, dynamicStyles.modalContent, { height: '65%' }]}>
             <View style={styles.modalHeader}>
-              <Text style={[styles.modalTitle, dynamicStyles.text]}>Scegli Squadra {showPodiumSelector === '3rd' ? '3° Posto' : '4° Posto'}</Text>
+              <View>
+                <Text style={[styles.modalTitle, dynamicStyles.text]}>Imposta Squadra {showPodiumSelector === '3rd' ? '3° Posto' : '4° Posto'}</Text>
+                <Text style={[dynamicStyles.subText, { fontSize: 12 }]}>Seleziona la squadra reale arrivata al {showPodiumSelector === '3rd' ? '3°' : '4°'} posto</Text>
+              </View>
               <TouchableOpacity onPress={() => setShowPodiumSelector(null)}>
-                <Ionicons name="close" size={24} color={dynamicStyles.text.color} />
+                <Ionicons name="close" size={26} color={dynamicStyles.text.color} />
               </TouchableOpacity>
             </View>
+
             <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 20 }}>
-              {allTournamentTeams.map(t => (
-                <TouchableOpacity
-                  key={t}
-                  style={[styles.pCard, dynamicStyles.card, { marginVertical: 4, borderRadius: 12, borderWidth: 1, borderColor: (showPodiumSelector === '3rd' ? group?.tournament_3rd_team_name === t : group?.tournament_4th_team_name === t) ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA') }]}
-                  onPress={() => {
-                    if (showPodiumSelector === '3rd') {
-                      handleUpdateGroupSettings({ tournament_3rd_team_name: t });
-                      setShowPodiumSelector('4th');
-                    } else {
-                      handleUpdateGroupSettings({ tournament_4th_team_name: t });
-                      setShowPodiumSelector(null);
-                    }
-                  }}
-                >
-                  <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '700', flex: 1 }]}>{t}</Text>
-                  {(showPodiumSelector === '3rd' ? group?.tournament_3rd_team_name === t : group?.tournament_4th_team_name === t) && <Ionicons name="checkmark-circle" size={24} color="#007AFF" />}
-                </TouchableOpacity>
-              ))}
+              {allTournamentTeams.map(t => {
+                const isSelected3rd = group?.tournament_3rd_team_name === t;
+                const isSelected4th = group?.tournament_4th_team_name === t;
+                const isSelectedCurrent = showPodiumSelector === '3rd' ? isSelected3rd : isSelected4th;
+
+                const tPlayers = getTeamPlayersByName(t);
+                const tMatch = matches.find(m => m.team_a_name === t || m.team_b_name === t);
+                const isA = tMatch?.team_a_name === t;
+                const color = (isA ? tMatch?.team_a_color : tMatch?.team_b_color) || 'Grigia';
+                const logo = isA ? tMatch?.team_a_logo : tMatch?.team_b_logo;
+                const jerseyHex = getJerseyHex(color);
+
+                return (
+                  <TouchableOpacity
+                    key={t}
+                    style={[styles.pCard, dynamicStyles.card, { marginVertical: 6, borderRadius: 16, padding: 14, borderWidth: isSelectedCurrent ? 2 : 1, borderColor: isSelectedCurrent ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA'), flexDirection: 'row', alignItems: 'center', gap: 12 }]}
+                    onPress={() => {
+                      if (showPodiumSelector === '3rd') {
+                        handleUpdateGroupSettings({ tournament_3rd_team_name: t });
+                        setShowPodiumSelector('4th');
+                      } else {
+                        handleUpdateGroupSettings({ tournament_4th_team_name: t });
+                        setShowPodiumSelector(null);
+                      }
+                    }}
+                  >
+                    <View style={{ width: 34, height: 34, borderRadius: 17, borderWidth: 2, borderColor: jerseyHex, overflow: 'hidden', backgroundColor: '#FFF', justifyContent: 'center', alignItems: 'center' }}>
+                      {logo ? <Image source={{ uri: logo }} style={{ width: '100%', height: '100%' }} resizeMode="contain" /> : <Ionicons name="shirt" size={20} color={jerseyHex} />}
+                    </View>
+
+                    <View style={{ flex: 1 }}>
+                      <Text style={[dynamicStyles.text, { fontSize: 16, fontWeight: '800' }]}>{t.toUpperCase()}</Text>
+                      {tPlayers.length > 0 && (
+                        <Text style={[dynamicStyles.subText, { fontSize: 11, fontWeight: '600', marginTop: 2 }]} numberOfLines={1}>
+                          {tPlayers.map(p => p.nickname).join(', ')}
+                        </Text>
+                      )}
+                    </View>
+
+                    {isSelectedCurrent && <Ionicons name="checkmark-circle" size={26} color="#007AFF" />}
+                  </TouchableOpacity>
+                );
+              })}
             </ScrollView>
           </View>
         </View>
@@ -6115,11 +8165,14 @@ export default function GroupDetailScreen() {
       if (m.team_b_placeholder) qualifiedSlots.add(m.team_b_placeholder);
     });
 
+    const maxGroups = group?.num_groups || 1;
+    const effectiveGirone = selectedGirone !== 0 && selectedGirone > maxGroups ? 1 : selectedGirone;
+
     // Filtriamo le partite per il girone selezionato in modo robusto
     const gironeMatches = matches.filter(m => {
       const isGroupPhase = !m.match_phase || m.match_phase === 'group';
       const mGroup = m.tournament_group || 1;
-      return isGroupPhase && Number(mGroup) === Number(selectedGirone);
+      return isGroupPhase && Number(mGroup) === Number(effectiveGirone);
     });
 
     // 0. Inizializzazione di tutte le squadre presenti nel calendario del girone selezionato
@@ -6175,39 +8228,7 @@ export default function GroupDetailScreen() {
       });
     });
 
-    const sortedTeams = Object.values(teamStatsMap).sort((a, b) => {
-      if (b.points !== a.points) return b.points - a.points;
-
-      // 1. Scontro diretto
-      const h2hMatches = matches.filter(m =>
-        (m.status === 'played' || m.status === undefined) &&
-        ((m.team_a_name === a.name && m.team_b_name === b.name) ||
-         (m.team_a_name === b.name && m.team_b_name === a.name))
-      );
-
-      let aH2hPoints = 0;
-      let bH2hPoints = 0;
-      h2hMatches.forEach(m => {
-        if (m.team_a_name === a.name) {
-          if (m.team_a_score > m.team_b_score) aH2hPoints += (group?.points_win ?? 3);
-          else if (m.team_a_score < m.team_b_score) bH2hPoints += (group?.points_win ?? 3);
-          else { aH2hPoints += (group?.points_draw ?? 1); bH2hPoints += (group?.points_draw ?? 1); }
-        } else {
-          if (m.team_a_score > m.team_b_score) bH2hPoints += (group?.points_win ?? 3);
-          else if (m.team_a_score < m.team_b_score) aH2hPoints += (group?.points_win ?? 3);
-          else { aH2hPoints += (group?.points_draw ?? 1); bH2hPoints += (group?.points_draw ?? 1); }
-        }
-      });
-      if (aH2hPoints !== bH2hPoints) return bH2hPoints - aH2hPoints;
-
-      // 2. Differenza Goal (DG)
-      const dgA = a.g_for - a.g_against;
-      const dgB = b.g_for - b.g_against;
-      if (dgB !== dgA) return dgB - dgA;
-
-      // 3. Goal Fatti (GF)
-      return b.g_for - a.g_for;
-    });
+    const sortedTeams = Object.values(teamStatsMap).sort((a, b) => compareTournamentTeams(a, b, matches, group));
 
     const renderTournamentHeaderFixed = () => (
       <View style={[styles.pCard, dynamicStyles.card, { height: 45, borderBottomWidth: 2, paddingVertical: 0, borderRightWidth: 1, borderRightColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', justifyContent: 'center' }]}>
@@ -6231,7 +8252,7 @@ export default function GroupDetailScreen() {
     );
 
     const renderTournamentRowFixed = (item: any, index: number) => {
-      const isQualified = qualifiedSlots.has(`${index + 1}-G${selectedGirone}`);
+      const isQualified = qualifiedSlots.has(`${index + 1}-G${effectiveGirone}`);
       const teamHex = getJerseyHex(item.color);
 
       return (
@@ -6309,24 +8330,24 @@ export default function GroupDetailScreen() {
       <View style={{ flex: 1 }}>
         <View style={{ paddingHorizontal: 16, marginBottom: 12, marginTop: 8, flexDirection: 'row', gap: 10 }}>
           <TouchableOpacity
-            style={[styles.gironeHeader, { backgroundColor: getGironeColor(selectedGirone), flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 15, paddingVertical: 12, borderRadius: 12 }]}
+            style={[styles.gironeHeader, { backgroundColor: getGironeColor(effectiveGirone), flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 15, paddingVertical: 12, borderRadius: 12 }]}
             onPress={() => setShowGironeSelector(true)}
           >
             <Text style={{ color: '#FFF', fontWeight: '900', fontSize: 16, letterSpacing: 1 }}>
-              {selectedGirone === 0 ? 'FASE ELIMINATORIA' : (group?.num_groups === 1 ? 'GIRONE UNICO' : `GIRONE ${selectedGirone}`)}
+              {effectiveGirone === 0 ? 'FASE ELIMINATORIA' : (maxGroups === 1 ? 'GIRONE UNICO' : `GIRONE ${effectiveGirone}`)}
             </Text>
             <Ionicons name="chevron-down" size={22} color="#FFF" />
           </TouchableOpacity>
 
           <TouchableOpacity
-            onPress={selectedGirone === 0 ? handleShareBracket : handleShareTournamentStandings}
+            onPress={effectiveGirone === 0 ? handleShareBracket : handleShareTournamentStandings}
             style={{ width: 50, backgroundColor: '#34C759', borderRadius: 12, alignItems: 'center', justifyContent: 'center' }}
           >
             <Ionicons name="share-social-outline" size={24} color="#FFF" />
           </TouchableOpacity>
         </View>
 
-        {selectedGirone === 0 ? (
+        {effectiveGirone === 0 ? (
           <ScrollView style={{ flex: 1 }}>
             {renderPodium()}
             {renderBracket()}
@@ -6335,18 +8356,30 @@ export default function GroupDetailScreen() {
 
           <View style={{ flex: 1 }}>
             <ScrollView style={{ flex: 1 }} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); loadData(true); }} />}>
-              <View style={{ flexDirection: 'row' }}>
-                <View>
-                   {renderTournamentHeaderFixed()}
-                   {sortedTeams.map((item, index) => renderTournamentRowFixed(item, index))}
+              {sortedTeams.length === 0 ? (
+                <View style={{ alignItems: 'center', justifyContent: 'center', paddingTop: 60, paddingHorizontal: 30 }}>
+                  <Ionicons name="trophy-outline" size={48} color={isDarkMode ? '#3A3A3C' : '#C7C7CC'} />
+                  <Text style={[dynamicStyles.text, { fontSize: 16, fontWeight: '800', marginTop: 12, textAlign: 'center' }]}>
+                    Nessuna squadra nel torneo
+                  </Text>
+                  <Text style={[dynamicStyles.subText, { fontSize: 13, marginTop: 4, textAlign: 'center' }]}>
+                    Vai nella tab Genera per creare le squadre e confermare il girone.
+                  </Text>
                 </View>
-                <ScrollView horizontal showsHorizontalScrollIndicator={true}>
-                   <View>
-                      {renderTournamentHeaderScrollable()}
-                      {sortedTeams.map(renderTournamentRowScrollable)}
-                   </View>
-                </ScrollView>
-              </View>
+              ) : (
+                <View style={{ flexDirection: 'row' }}>
+                  <View>
+                     {renderTournamentHeaderFixed()}
+                     {sortedTeams.map((item, index) => renderTournamentRowFixed(item, index))}
+                  </View>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={true}>
+                     <View>
+                        {renderTournamentHeaderScrollable()}
+                        {sortedTeams.map(renderTournamentRowScrollable)}
+                     </View>
+                  </ScrollView>
+                </View>
+              )}
             </ScrollView>
 
             {isAdminOrOwner && group?.group_type === 'tournament' && matches.length > 0 && !hasKnockout && (
@@ -6457,8 +8490,10 @@ export default function GroupDetailScreen() {
 
   const renderTieBreakerSelectorModal = () => {
     if (!showTieBreakerSelector) return null;
-    const { num } = showTieBreakerSelector;
-    const options = [
+    const { num, mode } = showTieBreakerSelector;
+    const isTournamentMode = mode === 'tournament';
+
+    const championshipOptions = [
       { id: 'ratio', label: 'Media Punti Partita', icon: 'stats-chart-outline' },
       { id: 'incisivity', label: 'Incisività', icon: 'flash-outline' },
       { id: 'goals', label: 'Goal', icon: 'football-outline' },
@@ -6466,6 +8501,16 @@ export default function GroupDetailScreen() {
       { id: 'played', label: 'Partite Giocate', icon: 'calendar-outline' },
       { id: 'bonus', label: 'Bonus', icon: 'gift-outline' },
     ];
+
+    const tournamentOptions = [
+      { id: 'h2h', label: 'Scontri Diretti', icon: 'git-compare-outline' },
+      { id: 'dg', label: 'Differenza Reti', icon: 'swap-vertical-outline' },
+      { id: 'gf', label: 'Goal Fatti', icon: 'football-outline' },
+      { id: 'gs', label: 'Meno Goal Subiti', icon: 'shield-checkmark-outline' },
+      { id: 'won', label: 'Vittorie Totali', icon: 'trophy-outline' },
+    ];
+
+    const options = isTournamentMode ? tournamentOptions : championshipOptions;
 
     return (
       <Modal visible={!!showTieBreakerSelector} transparent animationType="fade">
@@ -6484,22 +8529,32 @@ export default function GroupDetailScreen() {
               Seleziona il parametro da usare in caso di parità di punti:
             </Text>
             <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 20 }}>
-              {options.map((opt) => (
-                <TouchableOpacity
-                  key={opt.id}
-                  style={[styles.pCard, dynamicStyles.card, { marginVertical: 4, borderRadius: 12, borderWidth: 1, borderColor: (num === 1 ? group?.tie_breaker_1 === opt.id : group?.tie_breaker_2 === opt.id) ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA') }]}
-                  onPress={() => {
-                    handleUpdateGroupSettings(num === 1 ? { tie_breaker_1: opt.id } : { tie_breaker_2: opt.id });
-                    setShowTieBreakerSelector(null);
-                  }}
-                >
-                  <View style={[styles.groupIcon, { backgroundColor: '#007AFF20', width: 34, height: 34, borderRadius: 10, marginRight: 10 }]}>
-                    <Ionicons name={opt.icon as any} size={18} color="#007AFF" />
-                  </View>
-                  <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '700', flex: 1 }]}>{opt.label}</Text>
-                  {(num === 1 ? group?.tie_breaker_1 === opt.id : group?.tie_breaker_2 === opt.id) && <Ionicons name="checkmark-circle" size={24} color="#007AFF" />}
-                </TouchableOpacity>
-              ))}
+              {options.map((opt) => {
+                const isSelected = isTournamentMode
+                  ? (num === 1 ? (group?.tournament_tie_breaker_1 || 'h2h') === opt.id : (group?.tournament_tie_breaker_2 || 'dg') === opt.id)
+                  : (num === 1 ? (group?.tie_breaker_1 || 'ratio') === opt.id : (group?.tie_breaker_2 || 'incisivity') === opt.id);
+
+                return (
+                  <TouchableOpacity
+                    key={opt.id}
+                    style={[styles.pCard, dynamicStyles.card, { marginVertical: 4, borderRadius: 12, borderWidth: 1, borderColor: isSelected ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA') }]}
+                    onPress={() => {
+                      if (isTournamentMode) {
+                        handleUpdateGroupSettings(num === 1 ? { tournament_tie_breaker_1: opt.id } : { tournament_tie_breaker_2: opt.id });
+                      } else {
+                        handleUpdateGroupSettings(num === 1 ? { tie_breaker_1: opt.id } : { tie_breaker_2: opt.id });
+                      }
+                      setShowTieBreakerSelector(null);
+                    }}
+                  >
+                    <View style={[styles.groupIcon, { backgroundColor: '#007AFF20', width: 34, height: 34, borderRadius: 10, marginRight: 10 }]}>
+                      <Ionicons name={opt.icon as any} size={18} color="#007AFF" />
+                    </View>
+                    <Text style={[dynamicStyles.text, { fontSize: 15, fontWeight: '700', flex: 1 }]}>{opt.label}</Text>
+                    {isSelected && <Ionicons name="checkmark-circle" size={24} color="#007AFF" />}
+                  </TouchableOpacity>
+                );
+              })}
             </ScrollView>
           </View>
         </View>
@@ -6683,12 +8738,21 @@ export default function GroupDetailScreen() {
                       </View>
                     )}
 
-                    {t.players.map(p => (
-                      <View key={p.id} style={[styles.teamPlayerRow, { paddingVertical: isScheduled ? 2 : 3 }]}>
-                        <View style={[styles.tpInfo, { marginLeft: isScheduled ? 0 : 12 }]}>
-                          <Text style={[styles.tpName, dynamicStyles.text, { fontSize: 14 }]}>{p.nickname}</Text>
-                          {isScheduled && <Text style={[styles.tpRole, { color: ROLE_COLORS[p.role], fontSize: 9 }]}>{p.role}</Text>}
-                        </View>
+                    {t.players.map(p => {
+                      const originalP = players.find(op => op.id === p.id) || p;
+                      const isDynamic = group?.use_dynamic_form === true;
+                      const trend = originalP.form_trend;
+
+                      return (
+                        <View key={p.id} style={[styles.teamPlayerRow, { paddingVertical: isScheduled ? 2 : 3 }]}>
+                          <View style={[styles.tpInfo, { marginLeft: isScheduled ? 0 : 12 }]}>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                              <Text style={[styles.tpName, dynamicStyles.text, { fontSize: 14 }]}>{p.nickname}</Text>
+                              {isDynamic && trend === 'up' && <Text style={{ fontSize: 11 }}>🔥</Text>}
+                              {isDynamic && trend === 'down' && <Text style={{ fontSize: 11 }}>❄️</Text>}
+                            </View>
+                            {isScheduled && <Text style={[styles.tpRole, { color: ROLE_COLORS[p.role], fontSize: 9 }]}>{p.role}</Text>}
+                          </View>
                         {!isScheduled && (
                           <View style={{ flexDirection: 'row', gap: 0 }}>
                             <View style={{ width: 35, alignItems: 'center', justifyContent: 'center', flexDirection: 'row' }}>
@@ -6734,7 +8798,8 @@ export default function GroupDetailScreen() {
                           </View>
                         )}
                       </View>
-                    ))}
+                    );
+                  })}
                     {!isScheduled && (t.own || 0) > 0 && (
                       <View style={[styles.teamPlayerRow, { paddingVertical: 2, opacity: 0.7 }]}>
                         <View style={{ flex: 1 }} />
@@ -6797,7 +8862,7 @@ export default function GroupDetailScreen() {
     <SafeAreaView style={[styles.container, dynamicStyles.container]} edges={['top']}>
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1 }} enabled={!teams}>
         <View style={styles.header}>
-          <TouchableOpacity onPress={() => teams ? setTeams(null) : router.back()} style={styles.backBtn}>
+          <TouchableOpacity onPress={() => { if (teams) { setTeams(null); setTempPlayerOverrides({}); } else { router.back(); } }} style={styles.backBtn}>
             <Ionicons name="arrow-back" size={24} color={isDarkMode ? "#FFF" : "#007AFF"} />
           </TouchableOpacity>
           <Text style={[styles.headerTitle, dynamicStyles.text]} numberOfLines={1}>{teams ? 'Squadre' : (group?.name || 'Gruppo')}</Text>
@@ -6872,6 +8937,46 @@ export default function GroupDetailScreen() {
 
         {teams ? renderTeamsResult() : (
           <View style={{ flex: 1 }}>
+            {(() => {
+              if (group?.show_birthday_notifications === false) return null;
+              const bdayPlayers = players.filter(p => {
+                if (!p.date_of_birth) return false;
+                const parts = String(p.date_of_birth).split('T')[0].split('-');
+                if (parts.length < 3) return false;
+                const m = parseInt(parts[1], 10) - 1;
+                const d = parseInt(parts[2], 10);
+                const now = new Date();
+                return now.getMonth() === m && now.getDate() === d;
+              });
+
+              if (bdayPlayers.length === 0) return null;
+
+              return (
+                <View style={{
+                  backgroundColor: 'rgba(255, 45, 85, 0.12)',
+                  borderWidth: 1,
+                  borderColor: 'rgba(255, 45, 85, 0.3)',
+                  borderRadius: 14,
+                  marginHorizontal: 16,
+                  marginTop: 6,
+                  marginBottom: 10,
+                  padding: 12,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 12
+                }}>
+                  <Text style={{ fontSize: 26 }}>🎂</Text>
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ fontSize: 13, fontWeight: '900', color: '#FF2D55' }}>
+                      TANTI AUGURI! 🎉
+                    </Text>
+                    <Text style={{ fontSize: 11, fontWeight: '700', color: dynamicStyles.text.color, marginTop: 1 }}>
+                      Oggi è il compleanno di <Text style={{ fontWeight: '900', color: '#FF2D55' }}>{bdayPlayers.map(p => p.nickname).join(', ')}</Text>! Ricordati di fargli gli auguri! ⚽
+                    </Text>
+                  </View>
+                </View>
+              );
+            })()}
             {showConfig && (
               <View style={[styles.configContainer, dynamicStyles.card, { marginHorizontal: 20, marginBottom: 12, padding: 20, shadowColor: '#000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.1, shadowRadius: 12, elevation: 5 }]}>
                 <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 20 }}>
@@ -7029,161 +9134,66 @@ export default function GroupDetailScreen() {
 
                     {/* SEZIONE TORNEO */}
                     {group?.group_type === 'tournament' && (
-                      <>
-                        {/* 1. Numero Squadre */}
-                        <View style={{ marginBottom: 15 }}>
-                          <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 13, marginBottom: 8 }]}>Numero Squadre</Text>
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-                            <View style={[dynamicStyles.card, { flexDirection: 'row', alignItems: 'center', padding: 4, borderRadius: 10, borderWidth: 1 }]}>
-                              {isAdminOrOwner && (
-                                <TouchableOpacity
-                                  onPress={() => {
-                                    const newVal = Math.max(3, numTeams - 1);
-                                    setNumTeams(newVal);
-                                    const finalGroups = newVal < 6 ? 1 : numGroups;
-                                    setNumGroups(finalGroups);
-                                    handleUpdateGroupSettings({ num_teams: newVal, num_groups: finalGroups });
-                                  }}
-                                  style={{ width: 32, height: 32, borderRadius: 8, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
-                                >
-                                  <Ionicons name="remove" size={20} color={isDarkMode ? "#FFF" : "#000"} />
-                                </TouchableOpacity>
-                              )}
-                              <Text style={[dynamicStyles.text, { fontSize: 18, fontWeight: '900', minWidth: 40, textAlign: 'center' }]}>{numTeams}</Text>
-                              {isAdminOrOwner && (
-                                <TouchableOpacity
-                                  onPress={() => {
-                                    const newVal = numTeams + 1;
-                                    setNumTeams(newVal);
-                                    handleUpdateGroupSettings({ num_teams: newVal });
-                                  }}
-                                  style={{ width: 32, height: 32, borderRadius: 8, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
-                                >
-                                  <Ionicons name="add" size={20} color={isDarkMode ? "#FFF" : "#000"} />
-                                </TouchableOpacity>
-                              )}
-                            </View>
-                            <Text style={[dynamicStyles.text, { fontSize: 16, fontWeight: '800', opacity: 0.7 }]}>Squadre Totali</Text>
-                          </View>
-                        </View>
-
-                        {/* 2. Numero Gironi */}
-                        <View style={{ marginBottom: 15 }}>
-                          <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 13, marginBottom: 8 }]}>Numero Gironi</Text>
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-                            <View style={[dynamicStyles.card, { flexDirection: 'row', alignItems: 'center', padding: 4, borderRadius: 10, borderWidth: 1 }]}>
-                              {isAdminOrOwner && (
-                                <TouchableOpacity
-                                  onPress={() => {
-                                    const newVal = Math.max(1, numGroups - 1);
-                                    setNumGroups(newVal);
-                                    handleUpdateGroupSettings({ num_groups: newVal });
-                                  }}
-                                  style={{ width: 32, height: 32, borderRadius: 8, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
-                                >
-                                  <Ionicons name="remove" size={20} color={isDarkMode ? "#FFF" : "#000"} />
-                                </TouchableOpacity>
-                              )}
-                              <Text style={[dynamicStyles.text, { fontSize: 18, fontWeight: '900', minWidth: 40, textAlign: 'center' }]}>{numGroups}</Text>
-                              {isAdminOrOwner && (
-                                <TouchableOpacity
-                                  onPress={() => {
-                                    if (numTeams < 6 && numGroups >= 1) {
-                                      Alert.alert("Torneo Sbilanciato", "Hai bisogno di almeno 6 squadre per creare 2 gironi.");
-                                      return;
-                                    }
-                                    const newVal = numGroups + 1;
-                                    setNumGroups(newVal);
-                                    handleUpdateGroupSettings({ num_groups: newVal });
-                                  }}
-                                  style={{ width: 32, height: 32, borderRadius: 8, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
-                                >
-                                  <Ionicons name="add" size={20} color={isDarkMode ? "#FFF" : "#000"} />
-                                </TouchableOpacity>
-                              )}
-                            </View>
-                            <Text style={[dynamicStyles.text, { fontSize: 16, fontWeight: '800', opacity: 0.7 }]}>Gironi</Text>
-                          </View>
-                        </View>
-
-                        {/* 3. Giocatori per squadra */}
-                        <View style={{ marginBottom: 15 }}>
-                          <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 13, marginBottom: 8 }]}>Giocatori per squadra</Text>
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-                            <View style={[dynamicStyles.card, { flexDirection: 'row', alignItems: 'center', padding: 4, borderRadius: 10, borderWidth: 1 }]}>
-                              {isAdminOrOwner && (
-                                <TouchableOpacity
-                                  onPress={() => {
-                                    const newVal = Math.max(1, matchType - 1);
-                                    setMatchType(newVal);
-                                    handleUpdateGroupSettings({ match_type: newVal });
-                                  }}
-                                  style={{ width: 32, height: 32, borderRadius: 8, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
-                                >
-                                  <Ionicons name="remove" size={20} color={isDarkMode ? "#FFF" : "#000"} />
-                                </TouchableOpacity>
-                              )}
-                              <Text style={[dynamicStyles.text, { fontSize: 18, fontWeight: '900', minWidth: 40, textAlign: 'center' }]}>{matchType}</Text>
-                              {isAdminOrOwner && (
-                                <TouchableOpacity
-                                  onPress={() => {
-                                    const newVal = matchType + 1;
-                                    setMatchType(newVal);
-                                    handleUpdateGroupSettings({ match_type: newVal });
-                                  }}
-                                  style={{ width: 32, height: 32, borderRadius: 8, backgroundColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', alignItems: 'center', justifyContent: 'center' }}
-                                >
-                                  <Ionicons name="add" size={20} color={isDarkMode ? "#FFF" : "#000"} />
-                                </TouchableOpacity>
-                              )}
-                            </View>
-                            <Text style={[dynamicStyles.text, { fontSize: 16, fontWeight: '800', opacity: 0.7 }]}>{matchType} vs {matchType}</Text>
-                          </View>
-                        </View>
-
-                        {/* 4. Giocatori (Importa da altro gruppo) */}
-                        <View style={{ marginBottom: 20 }}>
-                          <Text style={[styles.configSectionTitle, dynamicStyles.text, { fontSize: 13, marginBottom: 8 }]}>Giocatori</Text>
-                          <TouchableOpacity
-                            onPress={() => setShowImportPlayersModal(true)}
-                            style={{ backgroundColor: isDarkMode ? '#3A3A3C' : '#F2F2F7', borderRadius: 12, paddingVertical: 12, paddingHorizontal: 15, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderWidth: 1, borderColor: isDarkMode ? '#444' : '#E5E5EA' }}
-                          >
-                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                              <Ionicons name="people-outline" size={20} color="#007AFF" />
-                              <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '700' }]}>Importa da altro gruppo</Text>
-                            </View>
-                            <Ionicons name="chevron-forward" size={18} color="#8E8E93" />
-                          </TouchableOpacity>
-                        </View>
-
-                        {/* 5. Marcatori, Assist & Mostra Giocatori Nascosti */}
+                      <View style={{ backgroundColor: isDarkMode ? '#1C1C1E' : '#F2F2F7', borderRadius: 12, padding: 12, gap: 10, marginBottom: 20 }}>
                         {isAdminOrOwner && (
-                          <View style={{ backgroundColor: isDarkMode ? '#1C1C1E' : '#F2F2F7', borderRadius: 12, padding: 12, gap: 10, marginBottom: 20 }}>
-                            <View style={styles.bonusRow}>
-                              <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '600' }]}>Marcatori</Text>
-                              <Switch style={{ transform: [{ scale: 1.1 }] }} trackColor={{ false: '#767577', true: '#34C759' }} thumbColor="#FFF" value={group?.show_scorers} onValueChange={(v) => handleUpdateGroupSettings({ show_scorers: v })} />
-                            </View>
-                            <View style={styles.bonusRow}>
-                              <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '600' }]}>Assist</Text>
-                              <Switch style={{ transform: [{ scale: 1.1 }] }} trackColor={{ false: '#767577', true: '#34C759' }} thumbColor="#FFF" value={group?.show_assists} onValueChange={(v) => handleUpdateGroupSettings({ show_assists: v })} />
-                            </View>
-                            <View style={[styles.detailDivider, dynamicStyles.divider, { marginHorizontal: 0, opacity: 0.3 }]} />
-                            <View style={styles.bonusRow}>
-                              <View style={{ flex: 1, paddingRight: 10 }}>
-                                <Text style={[dynamicStyles.text, { fontSize: 14, fontWeight: '600' }]}>🙈 Mostra Giocatori Nascosti</Text>
-                                <Text style={[dynamicStyles.subText, { fontSize: 10, marginTop: 1 }]}>Includi anche i giocatori nascosti nelle liste e classifiche</Text>
+                          <TouchableOpacity
+                            onPress={() => { setTournamentStepIndex(0); setShowTournamentSettingsModal(true); }}
+                            style={{
+                              backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF',
+                              borderRadius: 16,
+                              padding: 18,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              borderWidth: 1,
+                              borderColor: '#007AFF40',
+                              marginTop: 10,
+                              marginBottom: 10
+                            }}
+                          >
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 15 }}>
+                              <View style={{ width: 44, height: 44, borderRadius: 12, backgroundColor: '#007AFF15', alignItems: 'center', justifyContent: 'center' }}>
+                                <Ionicons name="trophy" size={24} color="#007AFF" />
                               </View>
-                              <Switch
-                                style={{ transform: [{ scale: 1.1 }] }}
-                                trackColor={{ false: '#767577', true: '#FF9500' }}
-                                thumbColor="#FFF"
-                                value={group?.show_hidden_players === true}
-                                onValueChange={(v) => handleUpdateGroupSettings({ show_hidden_players: v })}
-                              />
+                              <View style={{ flex: 1 }}>
+                                <Text style={[dynamicStyles.text, { fontSize: 16, fontWeight: '800' }]}>Gestione Torneo</Text>
+                                <Text style={[dynamicStyles.subText, { fontSize: 11, marginTop: 1 }]} numberOfLines={2}>
+                                  Formato squadre, gironi, rosa e opzioni di visualizzazione
+                                </Text>
+                              </View>
+                            </View>
+                            <Ionicons name="chevron-forward" size={22} color="#007AFF" />
+                          </TouchableOpacity>
+                        )}
+
+                        <TouchableOpacity
+                          onPress={() => { setSharingStepIndex(0); setShowSharingSettingsModal(true); }}
+                          style={{
+                            backgroundColor: isDarkMode ? '#2C2C2E' : '#F8F9FF',
+                            borderRadius: 16,
+                            padding: 18,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            borderWidth: 1,
+                            borderColor: '#34C75940',
+                            marginBottom: 10
+                          }}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 15 }}>
+                            <View style={{ width: 44, height: 44, borderRadius: 12, backgroundColor: '#34C75915', alignItems: 'center', justifyContent: 'center' }}>
+                              <Ionicons name="share-social" size={24} color="#34C759" />
+                            </View>
+                            <View style={{ flex: 1 }}>
+                              <Text style={[dynamicStyles.text, { fontSize: 16, fontWeight: '800' }]}>Gestione Condivisione</Text>
+                              <Text style={[dynamicStyles.subText, { fontSize: 11, marginTop: 1 }]} numberOfLines={2}>
+                                Link Web, Token Accesso, Backup e Import/Export
+                              </Text>
                             </View>
                           </View>
-                        )}
-                      </>
+                          <Ionicons name="chevron-forward" size={22} color="#34C759" />
+                        </TouchableOpacity>
+                      </View>
                     )}
 
                   </View>
@@ -7318,19 +9328,29 @@ export default function GroupDetailScreen() {
                             </View>
                           </>
                         )}
-                        {isAdminOrOwner && (
-                          <>
-                            <View style={[styles.pDivider, dynamicStyles.divider, { height: 12 }]} />
-                            <View style={{alignItems: 'center'}}>
-                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
-                                <Text style={[styles.pStrNum, dynamicStyles.text, { fontSize: 13 }]}>{item.strength}</Text>
-                                {group?.use_dynamic_form && item.form_trend === 'up' && <Text style={{ fontSize: 9 }}>🔥</Text>}
-                                {group?.use_dynamic_form && item.form_trend === 'down' && <Text style={{ fontSize: 9 }}>📉</Text>}
+                        {(() => {
+                          const baseStr = Number(item.strength) || 5;
+                          const isDynamic = group?.use_dynamic_form === true;
+                          const trend = item.form_trend;
+                          const effStr = isDynamic
+                            ? (trend === 'up' ? Math.min(10.0, Number((baseStr + 0.5).toFixed(1))) : trend === 'down' ? Math.max(1.0, Number((baseStr - 0.5).toFixed(1))) : baseStr)
+                            : baseStr;
+                          const strColor = isDynamic && trend === 'up' ? '#34C759' : isDynamic && trend === 'down' ? '#FF3B30' : dynamicStyles.text.color;
+
+                          return (
+                            <>
+                              <View style={[styles.pDivider, dynamicStyles.divider, { height: 12 }]} />
+                              <View style={{alignItems: 'center'}}>
+                                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+                                  <Text style={[styles.pStrNum, { fontSize: 13, fontWeight: '900', color: strColor }]}>{effStr}</Text>
+                                  {isDynamic && trend === 'up' && <Text style={{ fontSize: 9 }}>🔥</Text>}
+                                  {isDynamic && trend === 'down' && <Text style={{ fontSize: 9 }}>❄️</Text>}
+                                </View>
+                                <Text style={styles.pStrLabel}>{isDynamic && trend && trend !== 'neutral' ? 'FRZ EFF.' : 'FRZ'}</Text>
                               </View>
-                              <Text style={styles.pStrLabel}>FRZ</Text>
-                            </View>
-                          </>
-                        )}
+                            </>
+                          );
+                        })()}
                       </View>
                     </TouchableOpacity>
                   )}
@@ -7361,7 +9381,18 @@ export default function GroupDetailScreen() {
                    {renderRoleFilter(teamSelectedRole, setTeamSelectedRole)}
                  </View>
                  <View style={[styles.selHeader, { marginTop: 0, marginBottom: 4 }]}>
-                   {manualStep !== -1 ? (
+                   {captainStep !== -1 ? (
+                     <View style={{ flexDirection: 'row', alignItems: 'center', width: '100%', backgroundColor: isDarkMode ? '#3A2E00' : '#FFF9E6', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 10, borderWidth: 1, borderColor: '#FF9500' }}>
+                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                         <View style={{ backgroundColor: '#FF9500', width: 20, height: 20, borderRadius: 10, alignItems: 'center', justifyContent: 'center' }}>
+                           <Text style={{ color: '#FFF', fontSize: 11, fontWeight: '900' }}>C</Text>
+                         </View>
+                         <Text style={{ fontSize: 12, fontWeight: '900', color: isDarkMode ? '#FFD60A' : '#B88600', flex: 1 }} numberOfLines={1}>
+                           {`SELEZIONA CAPITANO SQUADRA ${String.fromCharCode(65 + captainStep)} (${captainStep + 1}/${group?.group_type === 'tournament' ? numTeams : (numMatchesToGenerate * 2)})`}
+                         </Text>
+                       </View>
+                     </View>
+                   ) : manualStep !== -1 ? (
                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                        <View style={{ backgroundColor: '#007AFF', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8 }}>
                          <Text style={{ color: '#FFF', fontWeight: '900', fontSize: 12 }}>SQUADRA {String.fromCharCode(65 + manualStep)}</Text>
@@ -7371,24 +9402,47 @@ export default function GroupDetailScreen() {
                        </Text>
                      </View>
                    ) : (
-                     <Text style={[styles.selCount, dynamicStyles.subText]}>
-                       {selectedIds.size} / {group?.group_type === 'tournament' ? matchType * numTeams : matchType * 2}
-                     </Text>
+                     <>
+                       <Text style={[styles.selCount, dynamicStyles.subText]}>
+                         {selectedIds.size} / {group?.group_type === 'tournament' ? matchType * numTeams : matchType * 2 * numMatchesToGenerate}
+                       </Text>
+                       <TouchableOpacity
+                         onPress={selectAll}
+                       >
+                         <Text style={styles.selAllText}>Tutti</Text>
+                       </TouchableOpacity>
+                     </>
                    )}
-                   <TouchableOpacity
-                     onPress={manualStep !== -1 ? () => { setManualStep(-1); setSelectedIds(new Set()); setManualTeamsData([]); } : selectAll}
-                   >
-                     <Text style={[styles.selAllText, manualStep !== -1 && { color: '#FF3B30' }]}>
-                       {manualStep !== -1 ? 'Annulla' : 'Tutti'}
-                     </Text>
-                   </TouchableOpacity>
                  </View>
                  <FlatList data={filteredPlayersForTeams} renderItem={({ item }) => {
                    const isSel = selectedIds.has(item.id);
+                   const capIdx = captainIds.indexOf(item.id);
+                   const isCap = capIdx !== -1;
+
                    return (
-                     <TouchableOpacity style={[styles.selCard, dynamicStyles.card, isSel && styles.selCardActive]} onPress={() => togglePlayer(item.id)}>
-                       <View style={[styles.chk, isSel && styles.chkActive]}>{isSel && <Ionicons name="checkmark" size={14} color="#FFF" />}</View>
-                       <View style={styles.selPlayerInfo}><Text style={[styles.selNick, dynamicStyles.text, { fontSize: 15 }]}>{item.nickname}</Text><Text style={[styles.selRole, { color: ROLE_COLORS[item.role], fontSize: 10 }]}>{item.role}</Text></View>
+                     <TouchableOpacity
+                       style={[
+                         styles.selCard,
+                         dynamicStyles.card,
+                         isSel && styles.selCardActive,
+                         isCap && { borderColor: '#FF9500', borderWidth: 2 }
+                       ]}
+                       onPress={() => captainStep !== -1 ? handleSelectCaptain(item.id) : togglePlayer(item.id)}
+                     >
+                       <View style={[styles.chk, isSel && styles.chkActive, isCap && { backgroundColor: '#FF9500', borderColor: '#FF9500' }]}>
+                         {isCap ? <Text style={{ color: '#FFF', fontSize: 11, fontWeight: '900' }}>C</Text> : isSel && <Ionicons name="checkmark" size={14} color="#FFF" />}
+                       </View>
+                       <View style={styles.selPlayerInfo}>
+                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                           <Text style={[styles.selNick, dynamicStyles.text, { fontSize: 15 }]}>{item.nickname}</Text>
+                           {isCap && (
+                             <View style={{ backgroundColor: '#FF9500', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 5 }}>
+                               <Text style={{ color: '#FFF', fontSize: 9, fontWeight: '900' }}>C-{String.fromCharCode(65 + capIdx)}</Text>
+                             </View>
+                           )}
+                         </View>
+                         <Text style={[styles.selRole, { color: ROLE_COLORS[item.role], fontSize: 10 }]}>{item.role}</Text>
+                       </View>
                        <View style={[styles.pStrBadge, { backgroundColor: isDarkMode ? '#3A3A3C' : '#F2F2F7', flexDirection: 'row', gap: 6, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8, alignItems: 'center', justifyContent: 'center', marginLeft: 10 }]}>
                          <TouchableOpacity
                            onPress={(e) => { e.stopPropagation(); toggleFavorite(item.id); }}
@@ -7408,56 +9462,34 @@ export default function GroupDetailScreen() {
                              </View>
                            </>
                          )}
-                         {isAdminOrOwner && (
-                           <>
-                             <View style={[styles.pDivider, dynamicStyles.divider, { height: 12 }]} />
-                             <View style={{alignItems: 'center'}}>
-                               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
-                                 <Text style={[styles.pStrNum, dynamicStyles.text, { fontSize: 13 }]}>{item.strength}</Text>
-                                 {group?.use_dynamic_form && item.form_trend === 'up' && <Text style={{ fontSize: 9 }}>🔥</Text>}
-                                 {group?.use_dynamic_form && item.form_trend === 'down' && <Text style={{ fontSize: 9 }}>📉</Text>}
+                         {(() => {
+                           const baseStr = Number(item.strength) || 5;
+                           const isDynamic = group?.use_dynamic_form === true;
+                           const trend = item.form_trend;
+                           const effStr = isDynamic
+                             ? (trend === 'up' ? Math.min(10.0, Number((baseStr + 0.5).toFixed(1))) : trend === 'down' ? Math.max(1.0, Number((baseStr - 0.5).toFixed(1))) : baseStr)
+                             : baseStr;
+                           const strColor = isDynamic && trend === 'up' ? '#34C759' : isDynamic && trend === 'down' ? '#FF3B30' : dynamicStyles.text.color;
+
+                           return (
+                             <>
+                               <View style={[styles.pDivider, dynamicStyles.divider, { height: 12 }]} />
+                               <View style={{alignItems: 'center'}}>
+                                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+                                   <Text style={[styles.pStrNum, { fontSize: 13, fontWeight: '900', color: strColor }]}>{effStr}</Text>
+                                   {isDynamic && trend === 'up' && <Text style={{ fontSize: 9 }}>🔥</Text>}
+                                   {isDynamic && trend === 'down' && <Text style={{ fontSize: 9 }}>❄️</Text>}
+                                 </View>
+                                 <Text style={styles.pStrLabel}>{isDynamic && trend && trend !== 'neutral' ? 'FRZ EFF.' : 'FRZ'}</Text>
                                </View>
-                               <Text style={styles.pStrLabel}>FRZ</Text>
-                             </View>
-                           </>
-                         )}
+                             </>
+                           );
+                         })()}
                        </View>
                      </TouchableOpacity>
                    );
                  }} contentContainerStyle={[styles.listContent, { paddingBottom: group?.group_type === 'tournament' ? 90 : 130 }]} />
                  <View style={[styles.genBar, { bottom: Platform.OS === 'android' ? 14 : 4 }]}>
-                   {manualStep === -1 && group?.group_type !== 'tournament' && (
-                     <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', marginBottom: 8, gap: 6, backgroundColor: isDarkMode ? '#2C2C2E' : '#FFFFFF', padding: 6, borderRadius: 12, borderWidth: 1, borderColor: isDarkMode ? '#3A3A3C' : '#E5E5EA', shadowColor: '#000', shadowOffset: { width: 0, height: 2 }, shadowOpacity: 0.15, shadowRadius: 4, elevation: 4 }}>
-                       <Text style={[dynamicStyles.subText, { fontSize: 10, fontWeight: '800', marginRight: 2 }]}>BILANCIA PER:</Text>
-                       <TouchableOpacity
-                         onPress={() => handleUpdateGroupSettings({ use_spider_for_teams: false })}
-                         style={{
-                           paddingHorizontal: 12,
-                           paddingVertical: 6,
-                           borderRadius: 8,
-                           backgroundColor: !group?.use_spider_for_teams ? '#007AFF' : (isDarkMode ? '#1C1C1E' : '#F2F2F7'),
-                         }}
-                       >
-                         <Text style={{ fontSize: 11, fontWeight: '800', color: !group?.use_spider_for_teams ? '#FFF' : (isDarkMode ? '#AEAEB2' : '#8E8E93') }}>
-                           🏋️ Forza (FRZ)
-                         </Text>
-                       </TouchableOpacity>
-
-                       <TouchableOpacity
-                         onPress={() => handleUpdateGroupSettings({ use_spider_for_teams: true })}
-                         style={{
-                           paddingHorizontal: 12,
-                           paddingVertical: 6,
-                           borderRadius: 8,
-                           backgroundColor: group?.use_spider_for_teams ? '#007AFF' : (isDarkMode ? '#1C1C1E' : '#F2F2F7'),
-                         }}
-                       >
-                         <Text style={{ fontSize: 11, fontWeight: '800', color: group?.use_spider_for_teams ? '#FFF' : (isDarkMode ? '#AEAEB2' : '#8E8E93') }}>
-                           🕸️ Spider (SPD)
-                         </Text>
-                       </TouchableOpacity>
-                     </View>
-                   )}
                    {manualStep !== -1 ? (
                      <TouchableOpacity
                        style={[styles.genBtn, { backgroundColor: '#34C759' }, (selectedIds.size === 0 || selectedIds.size > matchType) && styles.genBtnDisabled]}
@@ -7467,23 +9499,48 @@ export default function GroupDetailScreen() {
                        <Ionicons name="checkmark-circle" size={22} color="#FFF" style={{ marginRight: 8 }} />
                        <Text style={styles.genText}>Conferma Squadra {String.fromCharCode(65 + manualStep)}</Text>
                      </TouchableOpacity>
-                   ) : (
-                     <View style={{ flexDirection: 'row', gap: 10 }}>
+                   ) : captainStep !== -1 ? (
+                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, width: '100%' }}>
+                       <View style={{ flex: 1, backgroundColor: isDarkMode ? '#3A2E00' : '#FFF9E6', paddingVertical: 10, paddingHorizontal: 12, borderRadius: 12, borderWidth: 1, borderColor: '#FF9500', justifyContent: 'center' }}>
+                         <Text style={{ fontSize: 11, fontWeight: '800', color: isDarkMode ? '#FFD60A' : '#B88600' }} numberOfLines={1}>
+                           {`Ⓒ Tocca un giocatore per Capitano ${String.fromCharCode(65 + captainStep)} (${captainStep + 1}/${group?.group_type === 'tournament' ? numTeams : (numMatchesToGenerate * 2)})`}
+                         </Text>
+                       </View>
                        <TouchableOpacity
-                         style={[styles.genBtn, { flex: 1, backgroundColor: '#8E8E93' }]}
+                         onPress={() => { setCaptainStep(-1); setCaptainIds([]); }}
+                         style={{ backgroundColor: '#FF3B30', paddingHorizontal: 16, height: 42, borderRadius: 12, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 4 }}
+                       >
+                         <Ionicons name="close-circle" size={18} color="#FFF" />
+                         <Text style={{ fontSize: 12, fontWeight: '900', color: '#FFF' }}>Annulla</Text>
+                       </TouchableOpacity>
+                     </View>
+                   ) : (
+                     <View style={{ flexDirection: 'row', gap: 6 }}>
+                       <TouchableOpacity
+                         style={[styles.genBtn, { flex: 1, backgroundColor: isDarkMode ? '#3A3A3C' : '#8E8E93', paddingHorizontal: 6 }]}
                          onPress={() => handleGenerate(true)}
                        >
-                         <Ionicons name="pencil" size={20} color="#FFF" style={{ marginRight: 8 }} />
-                         <Text style={styles.genText}>Manuale</Text>
+                         <Ionicons name="pencil" size={16} color="#FFF" style={{ marginRight: 4 }} />
+                         <Text style={[styles.genText, { fontSize: 11 }]}>Manuale</Text>
                        </TouchableOpacity>
 
                        <TouchableOpacity
-                         style={[styles.genBtn, { flex: 1.5 }, selectedIds.size !== (group?.group_type === 'tournament' ? matchType * numTeams : matchType * 2) && { opacity: 0.85 }]}
+                         style={[styles.genBtn, { flex: 1.1, backgroundColor: '#FF9500', paddingHorizontal: 6 }]}
+                         onPress={startCaptainSelection}
+                       >
+                         <View style={{ backgroundColor: '#FFF', width: 16, height: 16, borderRadius: 8, alignItems: 'center', justifyContent: 'center', marginRight: 4 }}>
+                           <Text style={{ color: '#FF9500', fontSize: 10, fontWeight: '900' }}>C</Text>
+                         </View>
+                         <Text style={[styles.genText, { fontSize: 11 }]}>Capitani</Text>
+                       </TouchableOpacity>
+
+                       <TouchableOpacity
+                         style={[styles.genBtn, { flex: 1.3, paddingHorizontal: 6 }, selectedIds.size !== (group?.group_type === 'tournament' ? matchType * numTeams : matchType * 2 * numMatchesToGenerate) && { opacity: 0.85 }]}
                          onPress={() => handleGenerate(false)}
                          disabled={generating}
                        >
-                         <Ionicons name="flash" size={20} color="#FFF" style={{ marginRight: 8 }} />
-                         <Text style={styles.genText}>Bilanciata</Text>
+                         <Ionicons name="flash" size={16} color="#FFF" style={{ marginRight: 4 }} />
+                         <Text style={[styles.genText, { fontSize: 11 }]}>Bilanciata</Text>
                        </TouchableOpacity>
                      </View>
                    )}
@@ -7695,14 +9752,18 @@ export default function GroupDetailScreen() {
         {renderLinkModal()}
         {renderTieBreakerSelectorModal()}
         {renderCareerSettingsModal()}
+        {renderDynamicFormDateModal()}
+        {renderStandingsDatePickerModal()}
         {renderRadarConfigModal()}
         {renderBonusSettingsModal()}
         {renderSharingSettingsModal()}
         {renderCalcettoSettingsModal()}
+        {renderTournamentSettingsModal()}
         {renderMatchSharePreview()}
         {renderStandingsSharePreview()}
         {renderTournamentStandingsSharePreview()}
         {renderBracketSharePreview()}
+        {renderPodiumSharePreview()}
         {renderMatchesSharePreview()}
         {renderPlayersSharePreview()}
         {renderTeamDetailsSharePreview()}
@@ -7713,6 +9774,8 @@ export default function GroupDetailScreen() {
         {renderKnockoutBuilderModal()}
         {renderPlayerSelectorModal()}
         {renderRosterAddSelectorModal()}
+        {renderLogoPickerModal()}
+        {renderAiLogoModal()}
 
         {/* Modal Modifica Nome Squadra */}
         <Modal visible={!!showNameEditor} transparent animationType="fade">

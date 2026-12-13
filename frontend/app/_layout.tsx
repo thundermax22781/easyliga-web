@@ -9,12 +9,13 @@ import { initializeAuth } from '../src/supabase';
 import { scheduleBirthdayNotifications } from '../src/api';
 import * as Notifications from 'expo-notifications';
 
-// Configura come gestire le notifiche quando l'app è aperta
+// Configura come gestire le notifiche quando l'app è aperta (In Primo Piano)
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
     shouldShowAlert: true,
+    shouldShowBanner: true,
     shouldPlaySound: true,
-    shouldSetBadge: false,
+    shouldSetBadge: true,
   }),
 });
 

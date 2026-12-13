@@ -23,7 +23,7 @@ import { useRouter, useLocalSearchParams } from 'expo-router';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import ViewShot from 'react-native-view-shot';
 import * as Sharing from 'expo-sharing';
-import { fetchPlayers, savePlayer, deletePlayer, ROLES, ROLE_COLORS, STRENGTH_VALUES, Player, Match, calculateStandings, PlayerStats, fetchGroups, fetchMatches } from '../../src/api';
+import { fetchPlayers, savePlayer, deletePlayer, ROLES, ROLE_COLORS, STRENGTH_VALUES, Player, Match, calculateStandings, PlayerStats, fetchGroups, fetchMatches, parseDateString, formatDateToYYYYMMDD, formatDateIT } from '../../src/api';
 import { useTheme } from '../../src/ThemeContext';
 import RadarChart from '../../src/components/RadarChart';
 
@@ -57,6 +57,7 @@ export default function PlayerDetailScreen() {
   const comparisonViewShotRef = useRef<any>(null);
 
   const [filteredMatchesInfo, setFilteredMatchesModal] = useState<{ title: string, matches: Match[] } | null>(null);
+  const [selectedTimeFilter, setSelectedTimeFilter] = useState<string>('all');
   const [visibleMatchesCount, setVisibleMatchesCount] = useState(5);
   const [showBonusBreakdown, setShowBonusBreakdown] = useState(false);
   const [showTournamentBreakdown, setShowTournamentBreakdown] = useState(false);
@@ -183,9 +184,9 @@ export default function PlayerDetailScreen() {
         setSurname(found.surname || '');
         setPhone(found.phone || '');
         setNickname(found.nickname);
-        const birthDate = found.date_of_birth ? new Date(found.date_of_birth) : new Date();
+        const birthDate = found.date_of_birth ? parseDateString(found.date_of_birth) : new Date();
         setDob(birthDate);
-        setManualDobText(birthDate.toLocaleDateString('it-IT'));
+        setManualDobText(formatDateIT(found.date_of_birth));
         setRole(found.role);
         setStrength(found.strength);
         setStrengthText(String(found.strength));
@@ -306,7 +307,7 @@ export default function PlayerDetailScreen() {
         name: name.trim() || undefined,
         surname: surname.trim() || undefined,
         phone: phone.trim() || undefined,
-        date_of_birth: dob.toISOString().split('T')[0],
+        date_of_birth: formatDateToYYYYMMDD(dob),
         role,
         strength,
         initial_strength: strength,
@@ -518,7 +519,7 @@ export default function PlayerDetailScreen() {
     return Content;
   };
 
-  const showFilteredMatches = (type: 'win' | 'draw' | 'loss' | 'cs' | 'personal' | 'defense') => {
+  const showFilteredMatches = (type: 'all' | 'win' | 'draw' | 'loss' | 'cs' | 'personal' | 'defense') => {
     if (!player || !playerMatches) return;
     const pId = String(player.id).trim();
     const pNick = player.nickname.toLowerCase().trim();
@@ -540,6 +541,10 @@ export default function PlayerDetailScreen() {
     };
 
     switch (type) {
+      case 'all':
+        title = "Tutte le Partite";
+        filtered = playerMatches.filter(m => !(m as any)._isLinked);
+        break;
       case 'win':
         title = "Partite Vinte";
         filtered = playerMatches.filter(m => {
@@ -596,27 +601,120 @@ export default function PlayerDetailScreen() {
     }
 
     if (filtered.length > 0) {
+      setSelectedTimeFilter('all');
       setFilteredMatchesModal({ title, matches: filtered });
     } else {
       Alert.alert("Info", `Nessuna partita trovata per: ${title}`);
     }
   };
 
+  const getTimeSlot = (dateStr: string) => {
+    if (!dateStr) return 'Altro';
+    const d = new Date(dateStr);
+    if (isNaN(d.getTime())) return 'Altro';
+    const hours = d.getHours();
+    const minutes = d.getMinutes();
+    if (hours === 19 || (hours === 18 && minutes >= 45) || (hours === 20 && minutes <= 15)) return '19:30';
+    if ((hours === 20 && minutes >= 16) || (hours === 21 && minutes <= 45)) return '20:30';
+    return 'Altro';
+  };
+
   const renderFilteredMatchesModal = () => {
     if (!filteredMatchesInfo) return null;
+    const allMatches = filteredMatchesInfo.matches;
+    const count1930 = allMatches.filter(m => getTimeSlot(m.date) === '19:30').length;
+    const count2030 = allMatches.filter(m => getTimeSlot(m.date) === '20:30').length;
+    const countAltro = allMatches.filter(m => getTimeSlot(m.date) === 'Altro').length;
+
+    const displayedMatches = allMatches.filter(m => {
+      if (selectedTimeFilter === 'all') return true;
+      return getTimeSlot(m.date) === selectedTimeFilter;
+    });
+
     return (
       <Modal visible={!!filteredMatchesInfo} animationType="slide" transparent={true} onRequestClose={() => setFilteredMatchesModal(null)}>
         <View style={styles.modalOverlay}>
           <TouchableWithoutFeedback onPress={() => setFilteredMatchesModal(null)}>
             <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 }} />
           </TouchableWithoutFeedback>
-          <View style={[styles.modalContent, dynamicStyles.modalContent, { height: '70%' }]}>
+          <View style={[styles.modalContent, dynamicStyles.modalContent, { height: '75%' }]}>
             <View style={styles.modalHeader}>
               <Text style={[styles.modalTitle, dynamicStyles.text]}>{filteredMatchesInfo.title}</Text>
               <TouchableOpacity onPress={() => setFilteredMatchesModal(null)}><Ionicons name="close" size={28} color={dynamicStyles.text.color} /></TouchableOpacity>
             </View>
+
+            {/* Filtri Orario (19:30 / 20:30 / Tutte) */}
+            <View style={{ flexDirection: 'row', gap: 8, paddingHorizontal: 15, paddingTop: 10, paddingBottom: 6, flexWrap: 'wrap' }}>
+              <TouchableOpacity
+                onPress={() => setSelectedTimeFilter('all')}
+                style={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  borderRadius: 20,
+                  backgroundColor: selectedTimeFilter === 'all' ? '#007AFF' : (isDarkMode ? '#2C2C2E' : '#F2F2F7'),
+                  borderWidth: 1,
+                  borderColor: selectedTimeFilter === 'all' ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA')
+                }}
+              >
+                <Text style={{ fontSize: 12, fontWeight: '800', color: selectedTimeFilter === 'all' ? '#FFF' : dynamicStyles.text.color }}>
+                  Tutte ({allMatches.length})
+                </Text>
+              </TouchableOpacity>
+              {count1930 > 0 && (
+                <TouchableOpacity
+                  onPress={() => setSelectedTimeFilter('19:30')}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 6,
+                    borderRadius: 20,
+                    backgroundColor: selectedTimeFilter === '19:30' ? '#007AFF' : (isDarkMode ? '#2C2C2E' : '#F2F2F7'),
+                    borderWidth: 1,
+                    borderColor: selectedTimeFilter === '19:30' ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA')
+                  }}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: '800', color: selectedTimeFilter === '19:30' ? '#FFF' : dynamicStyles.text.color }}>
+                    🕒 19:30 ({count1930})
+                  </Text>
+                </TouchableOpacity>
+              )}
+              {count2030 > 0 && (
+                <TouchableOpacity
+                  onPress={() => setSelectedTimeFilter('20:30')}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 6,
+                    borderRadius: 20,
+                    backgroundColor: selectedTimeFilter === '20:30' ? '#007AFF' : (isDarkMode ? '#2C2C2E' : '#F2F2F7'),
+                    borderWidth: 1,
+                    borderColor: selectedTimeFilter === '20:30' ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA')
+                  }}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: '800', color: selectedTimeFilter === '20:30' ? '#FFF' : dynamicStyles.text.color }}>
+                    🌙 20:30 ({count2030})
+                  </Text>
+                </TouchableOpacity>
+              )}
+              {countAltro > 0 && (
+                <TouchableOpacity
+                  onPress={() => setSelectedTimeFilter('Altro')}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 6,
+                    borderRadius: 20,
+                    backgroundColor: selectedTimeFilter === 'Altro' ? '#007AFF' : (isDarkMode ? '#2C2C2E' : '#F2F2F7'),
+                    borderWidth: 1,
+                    borderColor: selectedTimeFilter === 'Altro' ? '#007AFF' : (isDarkMode ? '#3A3A3C' : '#E5E5EA')
+                  }}
+                >
+                  <Text style={{ fontSize: 12, fontWeight: '800', color: selectedTimeFilter === 'Altro' ? '#FFF' : dynamicStyles.text.color }}>
+                    Altro ({countAltro})
+                  </Text>
+                </TouchableOpacity>
+              )}
+            </View>
+
             <ScrollView contentContainerStyle={{ padding: 15 }}>
-              {filteredMatchesInfo.matches.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()).map((m, idx) => {
+              {displayedMatches.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()).map((m, idx) => {
                 const isTeamA = m.team_a_players.map(pid => String(pid).trim()).includes(String(id).trim());
                 const isWin = isTeamA ? m.team_a_score > m.team_b_score : m.team_b_score > m.team_a_score;
                 const isDraw = m.team_a_score === m.team_b_score;
@@ -625,13 +723,17 @@ export default function PlayerDetailScreen() {
                 const pId = String(id).trim();
                 const pG = (m.goals?.[pId] || 0) as number;
                 const pA = (m.assists?.[pId] || 0) as number;
+                const mDateObj = new Date(m.date);
+                const timeStr = !isNaN(mDateObj.getTime()) ? mDateObj.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' }) : '';
 
                 return (
                   <View key={m.id}>
                     <TouchableOpacity style={styles.matchListItem} onPress={() => { setFilteredMatchesModal(null); setSelectedMatch(m); }}>
                       <View style={[styles.trendCircleMini, { backgroundColor: resultColor, width: 28, height: 28, borderRadius: 14 }]}><Ionicons name={resultIcon} size={18} color="#FFF" /></View>
                       <View style={{ flex: 1, marginLeft: 12 }}>
-                        <Text style={[styles.matchDate, dynamicStyles.subText]}>{new Date(m.date).toLocaleDateString('it-IT', { day: '2-digit', month: 'short' })}</Text>
+                        <Text style={[styles.matchDate, dynamicStyles.subText]}>
+                          {new Date(m.date).toLocaleDateString('it-IT', { day: '2-digit', month: 'short' })} {timeStr ? `• ${timeStr}` : ''}
+                        </Text>
                         <Text style={[styles.matchTeams, dynamicStyles.text]} numberOfLines={1}>{m.team_a_name} vs {m.team_b_name}</Text>
                       </View>
                       <View style={styles.matchScoreBox}>
@@ -644,7 +746,7 @@ export default function PlayerDetailScreen() {
                         )}
                       </View>
                     </TouchableOpacity>
-                    {idx < filteredMatchesInfo.matches.length - 1 && <View style={[styles.detailDivider, dynamicStyles.divider, { marginHorizontal: 0, opacity: 0.5 }]} />}
+                    {idx < displayedMatches.length - 1 && <View style={[styles.detailDivider, dynamicStyles.divider, { marginHorizontal: 0, opacity: 0.5 }]} />}
                   </View>
                 );
               })}
@@ -1205,6 +1307,7 @@ export default function PlayerDetailScreen() {
                   <ProfileStatRow label="Media Assist Fatti" value={stats.individual_assists / (stats.career_divisor || 1)} color="#34C759" />
                   <ProfileStatRow label="Media Goal Segnati Squadra" value={(stats.goals_done || 0) / (stats.career_divisor || 1)} color="#FF9500" />
                   <ProfileStatRow label="Media Goal Subiti" value={stats.goals_suffered / (stats.career_divisor || 1)} />
+                  <ProfileStatRow label="Media Difficoltà Avversari" value={stats.avg_opponent_strength || 0} color="#FF9500" />
                </View>
 
                <View style={[styles.chartCard, dynamicStyles.card, { marginHorizontal: 0, padding: 0, marginTop: 0, alignItems: 'center', justifyContent: 'center' }]}>
@@ -1318,6 +1421,7 @@ export default function PlayerDetailScreen() {
                   <ComparisonRow label="Media Assist Fatti" val1={stats.individual_assists / (stats.career_divisor || 1)} val2={comparisonStats.individual_assists / (comparisonStats.career_divisor || 1)} />
                   <ComparisonRow label="Media Goal Segnati Squadra" val1={(stats.goals_done || 0) / (stats.career_divisor || 1)} val2={(comparisonStats.goals_done || 0) / (comparisonStats.career_divisor || 1)} />
                   <ComparisonRow label="Media Goal Subiti" val1={stats.goals_suffered / (stats.career_divisor || 1)} val2={comparisonStats.goals_suffered / (comparisonStats.career_divisor || 1)} betterIsHigher={false} />
+                  <ComparisonRow label="Media Difficoltà Avversari" val1={stats.avg_opponent_strength || 0} val2={comparisonStats.avg_opponent_strength || 0} />
                </View>
 
                <View style={[styles.chartCard, dynamicStyles.card, { marginHorizontal: 0, padding: 0, marginTop: 0, marginBottom: 0 }]}>
@@ -1645,37 +1749,57 @@ export default function PlayerDetailScreen() {
               <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                 {player.date_of_birth && (
                   <Text style={[dynamicStyles.subText, { fontSize: 11, fontWeight: '700', marginRight: 8 }]}>
-                    {new Date(player.date_of_birth).toLocaleDateString('it-IT')}
+                    {formatDateIT(player.date_of_birth)}
                   </Text>
                 )}
                 <View style={[styles.headerStatBox, dynamicStyles.card]}><Text style={[styles.headerStatValue, dynamicStyles.text]}>{player.age}</Text><Text style={styles.headerStatLabel}>ANNI</Text></View>
               </View>
               {isAdminOrOwner && (
-                <View style={[styles.headerStatBox, dynamicStyles.card, { alignSelf: 'flex-end' }]}><Text style={[styles.headerStatValue, dynamicStyles.text]}>{player.strength}</Text><Text style={styles.headerStatLabel}>FORZA</Text></View>
+                <View style={[styles.headerStatBox, dynamicStyles.card, { alignSelf: 'flex-end' }]}>
+                  {(() => {
+                    const base = Number(player.strength) || 5;
+                    const isDynamic = group?.use_dynamic_form === true;
+                    const trend = player.form_trend;
+                    const effStr = isDynamic
+                      ? (trend === 'up' ? Math.min(10.0, Number((base + 0.5).toFixed(1))) : trend === 'down' ? Math.max(1.0, Number((base - 0.5).toFixed(1))) : base)
+                      : base;
+                    const strColor = isDynamic && trend === 'up' ? '#34C759' : isDynamic && trend === 'down' ? '#FF3B30' : dynamicStyles.text.color;
+
+                    return (
+                      <>
+                        <Text style={[styles.headerStatValue, { color: strColor }]}>{effStr}</Text>
+                        <Text style={styles.headerStatLabel}>{isDynamic && trend && trend !== 'neutral' ? 'FRZ EFF.' : 'FORZA'}</Text>
+                      </>
+                    );
+                  })()}
+                </View>
               )}
             </View>
           </View>
 
-          {player.form_trend && player.form_trend !== 'neutral' && (
+          {group?.use_dynamic_form && player.form_trend && player.form_trend !== 'neutral' && (
             <View style={{
               backgroundColor: player.form_trend === 'up' ? 'rgba(52, 199, 89, 0.15)' : 'rgba(255, 59, 48, 0.15)',
               borderWidth: 1,
               borderColor: player.form_trend === 'up' ? 'rgba(52, 199, 89, 0.3)' : 'rgba(255, 59, 48, 0.3)',
               paddingHorizontal: 12,
-              paddingVertical: 6,
-              borderRadius: 10,
+              paddingVertical: 8,
+              borderRadius: 12,
+              marginHorizontal: 18,
               marginTop: 10,
-              flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'center',
-              gap: 6
+              gap: 4
             }}>
               <Text style={{
                 fontSize: 12,
                 fontWeight: '900',
                 color: player.form_trend === 'up' ? '#34C759' : '#FF3B30'
               }}>
-                {player.form_trend === 'up' ? '🔥 STATO DI FORMA: IN CRESCITA (+0.5 FRZ)' : '📉 STATO DI FORMA: IN CALO (-0.5 FRZ)'}
+                {player.form_trend === 'up' ? '🔥 STATO DI FORMA: IN CRESCITA (+0.5 FRZ)' : '❄️ STATO DI FORMA: IN CALO (-0.5 FRZ)'}
+              </Text>
+              <Text style={{ fontSize: 10, fontWeight: '700', color: isDarkMode ? '#CCC' : '#666' }}>
+                Forza Base Manuale: {player.strength} → Forza Effettiva Bilanciata: {player.form_trend === 'up' ? Math.min(10.0, Number((player.strength + 0.5).toFixed(1))) : Math.max(1.0, Number((player.strength - 0.5).toFixed(1)))}
               </Text>
             </View>
           )}
@@ -1683,7 +1807,7 @@ export default function PlayerDetailScreen() {
           {stats && (
             <View style={[styles.bibbiaCard, dynamicStyles.card, { paddingVertical: 12, paddingHorizontal: 18 }]}>
               <ProfileStatRow label="Punti" value={stats.points} />
-              <ProfileStatRow label="Partite" value={stats.played} color="#A2845E" />
+              <ProfileStatRow label="Partite" value={stats.played} color="#A2845E" onPress={() => showFilteredMatches('all')} />
               <ProfileStatRow label="Vinte" value={stats.won} color="#34C759" onPress={() => showFilteredMatches('win')} />
               <ProfileStatRow label="Perse" value={stats.lost} color="#FF3B30" onPress={() => showFilteredMatches('loss')} />
               <ProfileStatRow label="Pareggiate" value={stats.drawn} color="#FF9500" onPress={() => showFilteredMatches('draw')} />
@@ -1717,6 +1841,7 @@ export default function PlayerDetailScreen() {
               <ProfileStatRow label="Media Assist Fatti" value={stats.individual_assists / (stats.career_divisor || 1)} color="#34C759" />
               <ProfileStatRow label="Media Goal Segnati Squadra" value={(stats.goals_done || 0) / (stats.career_divisor || 1)} color="#FF9500" />
               <ProfileStatRow label="Media Goal Subiti" value={stats.goals_suffered / (stats.career_divisor || 1)} />
+              <ProfileStatRow label="Media Difficoltà Avversari" value={stats.avg_opponent_strength || 0} color="#FF9500" />
             </View>
 
           )}

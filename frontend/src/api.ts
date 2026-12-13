@@ -1,6 +1,7 @@
 import { supabase } from './supabase';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Notifications from 'expo-notifications';
+import * as FileSystem from 'expo-file-system';
 import { Platform } from 'react-native';
 
 export interface Group {
@@ -42,11 +43,15 @@ export interface Group {
   tournament_group_winner_bonus?: number;
   tournament_top_scorer_bonus?: number;
   tournament_top_assistant_bonus?: number;
+  tournament_top_goalkeeper_bonus?: number;
+  tournament_tie_breaker_1?: string;
+  tournament_tie_breaker_2?: string;
   tournament_3rd_team_name?: string;
   tournament_4th_team_name?: string;
   radar_config?: Record<string, string[]>; // Configurazione metrica Radar Chart per ruolo
   show_spider_rating?: boolean; // Se mostrare il valore Spider (SPD) nelle schede
   show_hidden_players?: boolean; // Se mostrare i giocatori nascosti
+  num_matches_to_generate?: number; // Quante partite/sfide generare in campionato (1, 2 o 3)
   use_spider_for_teams?: boolean; // Se bilanciare le squadre usando il Rating Spider (SPD) anziché Forza (FRZ)
   hidden_player_ids?: string[]; // IDs dei giocatori nascosti per sincronizzazione cloud tra dispositivi
   use_dynamic_form?: boolean; // Se abilitare l'evoluzione dinamica della Forza (+/- 0.5 in base al rendimento dal momento dell'attivazione)
@@ -129,10 +134,48 @@ export interface PlayerStats {
   tournament_details?: { name: string, points: number, achievements: string[] }[]; // Dettagli per il palmarès
   career_divisor: number; // Partite Campionato + (Tornei * Peso)
   last_trend?: 'W' | 'L' | 'D';
+  total_opponent_strength?: number;
+  avg_opponent_strength?: number;
 }
 
-const calculateAge = (dob: string) => {
-  const birthDate = new Date(dob);
+export const parseDateString = (dateStr?: string): Date => {
+  if (!dateStr) return new Date();
+  const clean = String(dateStr).split('T')[0];
+  const parts = clean.split('-');
+  if (parts.length === 3) {
+    const year = parseInt(parts[0], 10);
+    const month = parseInt(parts[1], 10) - 1;
+    const day = parseInt(parts[2], 10);
+    if (!isNaN(year) && !isNaN(month) && !isNaN(day)) {
+      return new Date(year, month, day, 12, 0, 0);
+    }
+  }
+  return new Date(dateStr);
+};
+
+export const formatDateToYYYYMMDD = (d: Date): string => {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+export const formatDateIT = (dateStr?: string): string => {
+  if (!dateStr) return '';
+  const clean = String(dateStr).split('T')[0];
+  const parts = clean.split('-');
+  if (parts.length === 3) {
+    const day = parts[2].padStart(2, '0');
+    const month = parts[1].padStart(2, '0');
+    const year = parts[0];
+    return `${day}/${month}/${year}`;
+  }
+  return dateStr;
+};
+
+export const calculateAge = (dob: string) => {
+  if (!dob) return 0;
+  const birthDate = parseDateString(dob);
   const today = new Date();
   let age = today.getFullYear() - birthDate.getFullYear();
   const m = today.getMonth() - birthDate.getMonth();
@@ -315,33 +358,30 @@ export const syncCloudData = async (groupId?: string): Promise<Group | null> => 
       const rolesSaved = await AsyncStorage.getItem('cloud_group_roles');
       const roles = rolesSaved ? JSON.parse(rolesSaved) : {};
 
+      const existingCacheSaved = await AsyncStorage.getItem('cloud_groups_cache');
+      const existingCache: Group[] = existingCacheSaved ? JSON.parse(existingCacheSaved) : [];
+
       const mapped = allCloudGroups.map(g => {
         let role: 'owner' | 'admin' | 'viewer' | 'member' = 'viewer';
         if (user && g.admin_id === user.id) role = 'owner';
         else if (roles[g.id]) role = roles[g.id];
 
-        return { ...g, storage_type: 'cloud', role };
+        const cachedG = existingCache.find(cg => String(cg.id).trim() === String(g.id).trim());
+
+        return {
+          ...cachedG,
+          ...g,
+          num_matches_to_generate: g.num_matches_to_generate ?? cachedG?.num_matches_to_generate,
+          use_spider_for_teams: g.use_spider_for_teams ?? cachedG?.use_spider_for_teams,
+          show_spider_rating: g.show_spider_rating ?? cachedG?.show_spider_rating,
+          show_hidden_players: g.show_hidden_players ?? cachedG?.show_hidden_players,
+          show_birthday_notifications: g.show_birthday_notifications ?? cachedG?.show_birthday_notifications,
+          use_dynamic_form: g.use_dynamic_form ?? cachedG?.use_dynamic_form,
+          dynamic_form_enabled_at: g.dynamic_form_enabled_at ?? cachedG?.dynamic_form_enabled_at,
+          storage_type: 'cloud',
+          role
+        };
       });
-
-      // Applichiamo i metadati salvati localmente come fallback
-      const careerFields = [
-        'linked_group_ids', 'import_linked_data', 'tournament_match_weight',
-        'tournament_win_bonus', 'tournament_2nd_bonus', 'tournament_3rd_bonus',
-        'tournament_4th_bonus', 'tournament_group_winner_bonus',
-        'tournament_top_scorer_bonus', 'tournament_top_assistant_bonus',
-        'tournament_3rd_team_name', 'tournament_4th_team_name', 'radar_config', 'show_spider_rating', 'show_hidden_players', 'use_spider_for_teams', 'hidden_player_ids', 'use_dynamic_form', 'dynamic_form_enabled_at'
-      ];
-
-      for (const g of mapped) {
-        for (const field of careerFields) {
-          const override = await AsyncStorage.getItem(`override_${field}_${g.id}`);
-          if (override !== null && override !== undefined) {
-            try {
-              g[field] = JSON.parse(override);
-            } catch (e) {}
-          }
-        }
-      }
 
       await AsyncStorage.setItem('cloud_groups_cache', JSON.stringify(mapped));
 
@@ -364,7 +404,7 @@ export const syncCloudData = async (groupId?: string): Promise<Group | null> => 
 
         if (mRes.data) {
           const cleanMatches = mRes.data.filter(m => m.team_a_name !== 'METADATA' && m.team_b_name !== 'METADATA');
-          await AsyncStorage.setItem(`matches_${safeGid}`, JSON.stringify(cleanMatches));
+          await persistLocalMatches(safeGid, cleanMatches);
         }
 
         if (pRes.data) {
@@ -471,20 +511,6 @@ export const updateGroup = async (groupId: string, updates: Partial<Group> | str
       await AsyncStorage.setItem('cloud_groups_cache', JSON.stringify(updatedCache));
     }
 
-    const careerFields = [
-      'linked_group_ids', 'import_linked_data', 'tournament_match_weight',
-      'tournament_win_bonus', 'tournament_2nd_bonus', 'tournament_3rd_bonus',
-      'tournament_4th_bonus', 'tournament_group_winner_bonus',
-      'tournament_top_scorer_bonus', 'tournament_top_assistant_bonus',
-      'tournament_3rd_team_name', 'tournament_4th_team_name', 'radar_config', 'show_spider_rating', 'show_hidden_players', 'use_spider_for_teams', 'hidden_player_ids', 'use_dynamic_form', 'dynamic_form_enabled_at'
-    ];
-
-    for (const field of careerFields) {
-      if ((payload as any)[field] !== undefined) {
-        await AsyncStorage.setItem(`override_${field}_${groupId}`, JSON.stringify((payload as any)[field]));
-      }
-    }
-
     try {
       const { data, error } = await supabase.from('groups').update(payload).eq('id', groupId).select().single();
 
@@ -493,7 +519,14 @@ export const updateGroup = async (groupId: string, updates: Partial<Group> | str
         return { ...group, ...payload, storage_type: 'cloud' } as Group;
       }
 
-      return { ...group, ...data, ...payload, storage_type: 'cloud' } as Group;
+      const merged = { ...group, ...data, ...payload, storage_type: 'cloud' } as Group;
+      if (cloudCacheSaved) {
+        const cloudCache = JSON.parse(cloudCacheSaved);
+        const updatedCache = cloudCache.map((g: any) => g.id === groupId ? merged : g);
+        await AsyncStorage.setItem('cloud_groups_cache', JSON.stringify(updatedCache));
+      }
+
+      return merged;
     } catch (err) {
       return { ...group, ...payload, storage_type: 'cloud' } as Group;
     }
@@ -508,7 +541,7 @@ export const leaveGroup = async (groupId: string): Promise<void> => {
       await AsyncStorage.setItem('joined_cloud_groups', JSON.stringify(joined.filter(id => id !== groupId)));
     }
     await AsyncStorage.removeItem(`players_${groupId}`);
-    await AsyncStorage.removeItem(`matches_${groupId}`);
+    await clearMatchesStorage(groupId);
     const localSaved = await AsyncStorage.getItem('local_groups');
     if (localSaved) {
       const localGroups = JSON.parse(localSaved);
@@ -531,7 +564,7 @@ export const deleteGroup = async (groupId: string): Promise<void> => {
 
     // Pulizia accurata di tutti i dati locali associati al gruppo
     await AsyncStorage.removeItem(`players_${groupId}`);
-    await AsyncStorage.removeItem(`matches_${groupId}`);
+    await clearMatchesStorage(groupId);
     await AsyncStorage.removeItem(`needs_sync_${groupId}`);
     await AsyncStorage.removeItem(`last_sync_timestamp_${groupId}`);
     await AsyncStorage.removeItem(`override_links_${groupId}`);
@@ -553,7 +586,7 @@ export const deleteGroup = async (groupId: string): Promise<void> => {
          await AsyncStorage.setItem('joined_cloud_groups', JSON.stringify(joined.filter(id => id !== groupId)));
        }
        await AsyncStorage.removeItem(`players_${groupId}`);
-       await AsyncStorage.removeItem(`matches_${groupId}`);
+       await clearMatchesStorage(groupId);
 
        // Pulizia immediata della cache locale
        const cloudCacheSaved = await AsyncStorage.getItem('cloud_groups_cache');
@@ -731,25 +764,134 @@ export const deletePlayer = async (playerId: string): Promise<void> => {
 
 // --- PARTITE ---
 
-export const fetchMatches = async (groupId: string): Promise<Match[]> => {
-  // 1. Priorità Assoluta: Cache Locale (Orologio Svizzero)
-  const saved = await AsyncStorage.getItem(`matches_${groupId}`);
-  if (saved) return JSON.parse(saved);
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-  // 2. Fallback Cloud solo se cache vuota
+const getTeamLogoKey = (groupId: string, teamName: string) =>
+  `team_logo_${String(groupId).trim()}_${encodeURIComponent(String(teamName || '').trim().toLowerCase())}`;
+
+const persistTeamLogos = async (groupId: string, list: Match[]): Promise<void> => {
+  const safeGid = String(groupId).trim();
+  const logoByName = new Map<string, string>();
+  list.forEach(m => {
+    if (m.team_a_name && m.team_a_logo) logoByName.set(m.team_a_name, m.team_a_logo);
+    if (m.team_b_name && m.team_b_logo) logoByName.set(m.team_b_name, m.team_b_logo);
+  });
+
+  for (const [teamName, logo] of logoByName.entries()) {
+    // Evita di salvare un singolo logo > 1.4MB in SQLite (CursorWindow 2MB)
+    if (!logo || logo.length > 1400000) continue;
+    try {
+      await AsyncStorage.setItem(getTeamLogoKey(safeGid, teamName), logo);
+    } catch (e) {
+      console.warn(`Impossibile salvare logo squadra ${teamName}:`, e);
+    }
+  }
+};
+
+const hydrateTeamLogos = async (groupId: string, list: Match[]): Promise<Match[]> => {
+  const safeGid = String(groupId).trim();
+  const missingNames = new Set<string>();
+  list.forEach(m => {
+    if (m.team_a_name && !m.team_a_logo) missingNames.add(m.team_a_name);
+    if (m.team_b_name && !m.team_b_logo) missingNames.add(m.team_b_name);
+  });
+
+  if (missingNames.size === 0) return list;
+
+  const namesArr = Array.from(missingNames);
+  const keys = namesArr.map(n => getTeamLogoKey(safeGid, n));
+  const logoMap: Record<string, string> = {};
+
   try {
-    const { data, error } = await supabase
-      .from('matches')
-      .select('*')
-      .eq('group_id', groupId)
-      .order('date', { ascending: false });
+    const entries = await AsyncStorage.multiGet(keys);
+    entries.forEach(([_, val], idx) => {
+      if (val) logoMap[namesArr[idx]] = val;
+    });
+  } catch (e) {
+    // Fallback singolo se una chiave singola supera CursorWindow
+    for (let i = 0; i < keys.length; i++) {
+      try {
+        const val = await AsyncStorage.getItem(keys[i]);
+        if (val) logoMap[namesArr[i]] = val;
+      } catch {
+        try { await AsyncStorage.removeItem(keys[i]); } catch {}
+      }
+    }
+  }
 
-    if (!error && data && data.length > 0) {
-      await AsyncStorage.setItem(`matches_${groupId}`, JSON.stringify(data));
-      return data;
+  return list.map(m => ({
+    ...m,
+    team_a_logo: m.team_a_logo || (m.team_a_name ? logoMap[m.team_a_name] : undefined),
+    team_b_logo: m.team_b_logo || (m.team_b_name ? logoMap[m.team_b_name] : undefined),
+  }));
+};
+
+const persistLocalMatches = async (groupId: string, list: Match[]): Promise<void> => {
+  const safeGid = String(groupId).trim();
+  await persistTeamLogos(safeGid, list);
+
+  // Salviamo i match senza duplicare i base64 dei loghi dentro matches_${groupId}
+  // così la riga SQLite resta leggerissima (< 50KB) ed evita il limite CursorWindow (2MB) su Android
+  const stripped = list.map(m => {
+    const { team_a_logo, team_b_logo, ...rest } = m;
+    return rest;
+  });
+
+  await AsyncStorage.setItem(`matches_${safeGid}`, JSON.stringify(stripped));
+};
+
+const clearMatchesStorage = async (groupId: string): Promise<void> => {
+  const safeGid = String(groupId).trim();
+  await AsyncStorage.removeItem(`matches_${safeGid}`);
+  try {
+    const allKeys = await AsyncStorage.getAllKeys();
+    const logoPrefix = `team_logo_${safeGid}_`;
+    const logoKeys = allKeys.filter(k => k.startsWith(logoPrefix));
+    if (logoKeys.length > 0) {
+      await AsyncStorage.multiRemove(logoKeys);
     }
   } catch (e) {
-    console.warn(`Errore fallback cloud per ${groupId}:`, e);
+    console.warn("Cleanup team logos error:", e);
+  }
+};
+
+export const fetchMatches = async (groupId: string): Promise<Match[]> => {
+  const safeGid = String(groupId).trim();
+
+  // 1. Priorità Assoluta: Cache Locale (Orologio Svizzero)
+  try {
+    const saved = await AsyncStorage.getItem(`matches_${safeGid}`);
+    if (saved) {
+      const parsed: Match[] = JSON.parse(saved);
+      return await hydrateTeamLogos(safeGid, parsed);
+    }
+  } catch (e: any) {
+    console.warn(`Errore lettura cache matches_${safeGid} (CursorWindow/Overflow):`, e);
+    try {
+      await AsyncStorage.removeItem(`matches_${safeGid}`);
+    } catch {}
+  }
+
+  // 2. Fallback Cloud solo se cache vuota e groupId è UUID valido
+  if (UUID_REGEX.test(safeGid)) {
+    try {
+      const { data, error } = await supabase
+        .from('matches')
+        .select('*')
+        .eq('group_id', safeGid)
+        .order('date', { ascending: false });
+
+      if (!error && data && data.length > 0) {
+        try {
+          await persistLocalMatches(safeGid, data);
+        } catch (w) {
+          console.warn("Non è stato possibile aggiornare la cache locale matches:", w);
+        }
+        return await hydrateTeamLogos(safeGid, data);
+      }
+    } catch (e) {
+      console.warn(`Errore fallback cloud per ${safeGid}:`, e);
+    }
   }
 
   return [];
@@ -770,11 +912,12 @@ export const fetchGroupInfo = async (groupId: string): Promise<Partial<Group> | 
 
 export const saveMatchResult = async (match: Match): Promise<void> => {
   const groups = await fetchGroups();
-  const group = groups.find(g => g.id === match.group_id);
+  const group = groups.find(g => String(g.id).trim() === String(match.group_id).trim());
   const matches = await fetchMatches(match.group_id);
   const matchWithId = { ...match, id: match.id || Math.random().toString(36).substring(7) };
   const updatedLocal = match.id ? matches.map(m => m.id === match.id ? matchWithId : m) : [matchWithId, ...matches];
-  await AsyncStorage.setItem(`matches_${match.group_id}`, JSON.stringify(updatedLocal));
+
+  await persistLocalMatches(match.group_id, updatedLocal);
   if (group?.storage_type === 'cloud') {
     await setNeedsSync(match.group_id);
     const dataToSave: any = {
@@ -819,7 +962,7 @@ export const saveMatchResult = async (match: Match): Promise<void> => {
         // Aggiorniamo il match locale con l'ID reale generato da Supabase
         const realMatch = { ...matchWithId, ...res.data };
         const finalMatches = updatedLocal.map(m => m.id === matchWithId.id ? realMatch : m);
-        await AsyncStorage.setItem(`matches_${match.group_id}`, JSON.stringify(finalMatches));
+        await persistLocalMatches(match.group_id, finalMatches);
       } else if (res.error) {
         console.warn("Supabase Sync Warning:", res.error.message);
 
@@ -849,8 +992,12 @@ export const deleteMatch = async (matchId: string): Promise<void> => {
   for (const g of groups) {
     const matches = await fetchMatches(g.id);
     if (matches.find(m => m.id === matchId)) {
-      if (g.storage_type === 'local') await AsyncStorage.setItem(`matches_${g.id}`, JSON.stringify(matches.filter(m => m.id !== matchId)));
-      else { await setNeedsSync(g.id); await supabase.from('matches').delete().eq('id', matchId); }
+      const remaining = matches.filter(m => m.id !== matchId);
+      await persistLocalMatches(g.id, remaining);
+      if (g.storage_type === 'cloud') {
+        await setNeedsSync(g.id);
+        await supabase.from('matches').delete().eq('id', matchId);
+      }
       return;
     }
   }
@@ -858,7 +1005,7 @@ export const deleteMatch = async (matchId: string): Promise<void> => {
 
 export const resetTournamentResults = async (groupId: string): Promise<void> => {
   const groups = await fetchGroups();
-  const group = groups.find(g => g.id === groupId);
+  const group = groups.find(g => String(g.id).trim() === String(groupId).trim());
   if (!group) return;
 
   const matches = await fetchMatches(groupId);
@@ -875,9 +1022,8 @@ export const resetTournamentResults = async (groupId: string): Promise<void> => 
     status: 'scheduled' as const
   }));
 
-  if (group.storage_type === 'local') {
-    await AsyncStorage.setItem(`matches_${groupId}`, JSON.stringify(resetMatches));
-  } else {
+  await persistLocalMatches(groupId, resetMatches);
+  if (group.storage_type === 'cloud') {
     await setNeedsSync(groupId);
     // In Supabase we update multiple rows matching the group_id
     // Resetting all matches of the group to initial state
@@ -900,12 +1046,11 @@ export const resetTournamentResults = async (groupId: string): Promise<void> => 
 
 export const resetTournament = async (groupId: string): Promise<void> => {
   const groups = await fetchGroups();
-  const group = groups.find(g => g.id === groupId);
+  const group = groups.find(g => String(g.id).trim() === String(groupId).trim());
   if (!group) return;
 
-  if (group.storage_type === 'local') {
-    await AsyncStorage.removeItem(`matches_${groupId}`);
-  } else {
+  await clearMatchesStorage(groupId);
+  if (group.storage_type === 'cloud') {
     await setNeedsSync(groupId);
     await supabase.from('matches').delete().eq('group_id', groupId);
   }
@@ -937,7 +1082,9 @@ export const calculateStandings = async (groupId: string, playersData?: Player[]
       tournament_count: 0,
       tournament_bonus_points: 0,
       tournament_details: [],
-      career_divisor: 0
+      career_divisor: 0,
+      total_opponent_strength: 0,
+      avg_opponent_strength: 0
     };
     personalBonuses[safeId] = 0;
     defenseBonuses[safeId] = 0;
@@ -969,46 +1116,232 @@ export const calculateStandings = async (groupId: string, playersData?: Player[]
         }));
         allMatches.push(...weightedMatches);
 
-        // Calcolo bonus posizioni torneo (1°, 2°, 3° e 4°)
-        const finalMatch = linkedMatches.find(m => m.match_phase === 'final' && m.status === 'played');
-        const thirdPlaceMatch = linkedMatches.find(m => m.match_phase === 'third_place' && m.status === 'played');
+        const linkedGroupObj = groups.find(g => String(g.id).trim() === String(linkedId).trim());
+        const tName = linkedGroupObj?.name || `Torneo ${linkedId}`;
 
-        const assignBonus = (tids: string[], amount: number, label: string, tournamentName: string) => {
-          if (!tids) return;
-          const nicks = tids.map(tid =>
-            linkedPlayers.find(lp => String(lp.id).trim() === String(tid).trim())?.nickname?.toLowerCase().trim()
-          ).filter(Boolean);
+        // Set delle squadre che hanno già ricevuto un premio/posizione per evitare sovrapposizioni
+        const usedTeamsInTournament = new Set<string>();
+        // Set dei giocatori che hanno già ricevuto un premio in questo torneo per evitare che lo stesso giocatore sia 1°, 2° e 3°
+        const awardedPlayerIdsInTournament = new Set<string>();
+
+        // Mappatura automatica dei placeholder (es. "1-G1") ai nomi delle squadre qualificate
+        const qualifiedTeamsMap: Record<string, string> = {};
+        const maxGroups = linkedGroupObj?.num_groups || 1;
+        for (let gNum = 1; gNum <= maxGroups; gNum++) {
+          const teamStats: Record<string, any> = {};
+          const gironeMatches = linkedMatches.filter(m => (!m.match_phase || m.match_phase === 'group') && Number(m.tournament_group || 1) === gNum);
+          gironeMatches.forEach(m => {
+            if (!teamStats[m.team_a_name]) teamStats[m.team_a_name] = { name: m.team_a_name, points: 0, dg: 0, gf: 0 };
+            if (!teamStats[m.team_b_name]) teamStats[m.team_b_name] = { name: m.team_b_name, points: 0, dg: 0, gf: 0 };
+          });
+          gironeMatches.filter(m => m.status === 'played').forEach(m => {
+            const sA = teamStats[m.team_a_name];
+            const sB = teamStats[m.team_b_name];
+            if (sA && sB) {
+              sA.gf += (m.team_a_score || 0); sA.dg += (m.team_a_score || 0) - (m.team_b_score || 0);
+              sB.gf += (m.team_b_score || 0); sB.dg += (m.team_b_score || 0) - (m.team_a_score || 0);
+              if (m.team_a_score > m.team_b_score) sA.points += (linkedGroupObj?.points_win ?? 3);
+              else if (m.team_b_score > m.team_a_score) sB.points += (linkedGroupObj?.points_win ?? 3);
+              else { sA.points += (linkedGroupObj?.points_draw ?? 1); sB.points += (linkedGroupObj?.points_draw ?? 1); }
+            }
+          });
+          const sorted = Object.values(teamStats).sort((a, b) => b.points - a.points || b.dg - a.dg || b.gf - a.gf);
+          sorted.forEach((team, idx) => {
+            qualifiedTeamsMap[`${idx + 1}-G${gNum}`] = team.name;
+          });
+        }
+
+        const resolveLinkedTeamName = (m: Match, side: 'a' | 'b'): string => {
+          const placeholder = side === 'a' ? m.team_a_placeholder : m.team_b_placeholder;
+          const name = side === 'a' ? m.team_a_name : m.team_b_name;
+          const isGeneric = (n: string | undefined) => !n || n.toLowerCase().startsWith('vincitore') || n.toLowerCase().startsWith('squadra') || n.toLowerCase().includes('-g');
+
+          if (placeholder) {
+            if (placeholder.includes('-G') && qualifiedTeamsMap[placeholder]) {
+              return qualifiedTeamsMap[placeholder];
+            }
+            if (placeholder.toUpperCase().startsWith('W-I')) {
+              const refIdx = parseInt(placeholder.substring(3));
+              const refMatch = linkedMatches.find(x => x.knockout_index === refIdx) ||
+                               linkedMatches.find(x => x.description?.toLowerCase().includes(`incontro ${refIdx}`) || x.description?.toLowerCase().includes(`inc. ${refIdx}`));
+              if (refMatch && refMatch.status === 'played') {
+                const sA = Number(refMatch.team_a_score || 0), sB = Number(refMatch.team_b_score || 0);
+                const pA = Number(refMatch.team_a_penalties || 0), pB = Number(refMatch.team_b_penalties || 0);
+                const aWins = sA > sB || (sA === sB && pA > pB);
+                return resolveLinkedTeamName(refMatch, aWins ? 'a' : 'b');
+              }
+            }
+          }
+          if (name && !isGeneric(name)) return name;
+          return name || '';
+        };
+
+        // Mappatura precisa ed esaustiva di ogni squadra del torneo a tutti i suoi player IDs
+        const getExactTeamPlayers = (targetTeamName: string): string[] => {
+          if (!targetTeamName) return [];
+          const normTarget = targetTeamName.trim().toLowerCase();
+          const pids = new Set<string>();
+
+          // 1. Cerchiamo prima tra i match della fase a gironi (dove i nomi squadra sono espliciti e i roster definiti all'origine)
+          const groupMatches = linkedMatches.filter(m => !m.match_phase || m.match_phase === 'group');
+
+          groupMatches.forEach(m => {
+            if ((m.team_a_name || '').trim().toLowerCase() === normTarget && m.team_a_players) {
+              m.team_a_players.forEach(p => pids.add(String(p).trim()));
+            }
+            if ((m.team_b_name || '').trim().toLowerCase() === normTarget && m.team_b_players) {
+              m.team_b_players.forEach(p => pids.add(String(p).trim()));
+            }
+          });
+
+          // 2. Se non trovata nei gironi con nome esplicito, cerchiamo in qualsiasi match del torneo con nome esplicito
+          if (pids.size === 0) {
+            linkedMatches.forEach(m => {
+              if ((m.team_a_name || '').trim().toLowerCase() === normTarget && m.team_a_players) {
+                m.team_a_players.forEach(p => pids.add(String(p).trim()));
+              }
+              if ((m.team_b_name || '').trim().toLowerCase() === normTarget && m.team_b_players) {
+                m.team_b_players.forEach(p => pids.add(String(p).trim()));
+              }
+            });
+          }
+
+          return Array.from(pids);
+        };
+
+        const assignBonusForTeam = (teamName: string, directTids: string[], amount: number, label: string, tournamentName: string) => {
+          if (!teamName && (!directTids || directTids.length === 0)) return;
+
+          let pids = getExactTeamPlayers(teamName);
+          (directTids || []).forEach(id => {
+            if (id) pids.push(String(id).trim());
+          });
+
+          if (pids.length === 0) return;
+
+          const targetNicknames = new Set<string>();
+          const targetPids = new Set<string>();
+
+          pids.forEach(id => {
+            const cleanId = String(id).trim();
+            targetPids.add(cleanId);
+
+            const lp = linkedPlayers.find(x => String(x.id).trim() === cleanId);
+            if (lp?.nickname) targetNicknames.add(lp.nickname.trim().toLowerCase());
+
+            const mp = players.find(x => String(x.id).trim() === cleanId);
+            if (mp?.nickname) targetNicknames.add(mp.nickname.trim().toLowerCase());
+          });
+
           players.forEach(p => {
-            if (nicks.includes(p.nickname.toLowerCase().trim())) {
+            const pId = String(p.id).trim();
+            const pNick = p.nickname.trim().toLowerCase();
+
+            // VINCOLO FONDAMENTALE: Un giocatore non può ricevere 2 premi di posizione nello stesso torneo!
+            if (awardedPlayerIdsInTournament.has(pId)) return;
+
+            const isMatch = targetPids.has(pId) || targetNicknames.has(pNick);
+
+            if (isMatch) {
+              awardedPlayerIdsInTournament.add(pId);
+
               if (amount > 0) {
                 statsMap[p.id].points += amount;
                 statsMap[p.id].bonus_points += amount;
                 statsMap[p.id].tournament_bonus_points += amount;
               }
 
-              // Aggiungiamo ai dettagli per il palmarès (sempre, anche se bonus 0)
               if (!statsMap[p.id].tournament_details) statsMap[p.id].tournament_details = [];
               let tDet = statsMap[p.id].tournament_details!.find(d => d.name === tournamentName);
               if (!tDet) {
                 tDet = { name: tournamentName, points: 0, achievements: [] };
                 statsMap[p.id].tournament_details!.push(tDet);
               }
-              tDet.points += amount;
-              tDet.achievements.push(label);
+              if (!tDet.achievements.includes(label)) {
+                tDet.points += amount;
+                tDet.achievements.push(label);
+              }
             }
           });
         };
 
-        const linkedGroupObj = groups.find(g => String(g.id).trim() === String(linkedId).trim());
-        const tName = linkedGroupObj?.name || `Torneo ${linkedId}`;
+        const assignBonus = (tids: string[], amount: number, label: string, tournamentName: string) => {
+          if (!tids || tids.length === 0) return;
+
+          const targetNicknames = new Set<string>();
+          const targetPids = new Set<string>();
+
+          tids.forEach(id => {
+            const cleanId = String(id).trim();
+            targetPids.add(cleanId);
+
+            const lp = linkedPlayers.find(x => String(x.id).trim() === cleanId);
+            if (lp?.nickname) targetNicknames.add(lp.nickname.trim().toLowerCase());
+
+            const mp = players.find(x => String(x.id).trim() === cleanId);
+            if (mp?.nickname) targetNicknames.add(mp.nickname.trim().toLowerCase());
+          });
+
+          players.forEach(p => {
+            const pId = String(p.id).trim();
+            const pNick = p.nickname.trim().toLowerCase();
+
+            const isMatch = targetPids.has(pId) || targetNicknames.has(pNick);
+
+            if (isMatch) {
+              if (amount > 0) {
+                statsMap[p.id].points += amount;
+                statsMap[p.id].bonus_points += amount;
+                statsMap[p.id].tournament_bonus_points += amount;
+              }
+
+              if (!statsMap[p.id].tournament_details) statsMap[p.id].tournament_details = [];
+              let tDet = statsMap[p.id].tournament_details!.find(d => d.name === tournamentName);
+              if (!tDet) {
+                tDet = { name: tournamentName, points: 0, achievements: [] };
+                statsMap[p.id].tournament_details!.push(tDet);
+              }
+              if (!tDet.achievements.includes(label)) {
+                tDet.points += amount;
+                tDet.achievements.push(label);
+              }
+            }
+          });
+        };
+
+        // Identificazione della Finale
+        const finalMatch = linkedMatches.find(m =>
+          m.status === 'played' && (
+            m.match_phase === 'final' ||
+            (m.description?.toLowerCase().includes('finale') && !m.description?.toLowerCase().includes('semi') && !m.description?.toLowerCase().includes('3°')) ||
+            (m.match_phase !== 'group' && m.team_a_placeholder?.startsWith('W-I') && m.team_b_placeholder?.startsWith('W-I'))
+          )
+        );
+
+        const thirdPlaceMatch = linkedMatches.find(m =>
+          m.status === 'played' && (
+            m.match_phase === 'third_place' ||
+            m.description?.toLowerCase().includes('3°') ||
+            m.description?.toLowerCase().includes('terzo')
+          )
+        );
 
         if (finalMatch) {
           const sA = Number(finalMatch.team_a_score || 0), sB = Number(finalMatch.team_b_score || 0);
           const pA = Number(finalMatch.team_a_penalties || 0), pB = Number(finalMatch.team_b_penalties || 0);
           const aWins = sA > sB || (sA === sB && pA > pB);
 
-          assignBonus(aWins ? finalMatch.team_a_players : finalMatch.team_b_players, group?.tournament_win_bonus || 0, "1° Posto", tName);
-          assignBonus(aWins ? finalMatch.team_b_players : finalMatch.team_a_players, group?.tournament_2nd_bonus || 0, "2° Posto", tName);
+          const winnerName = resolveLinkedTeamName(finalMatch, aWins ? 'a' : 'b');
+          const runnerUpName = resolveLinkedTeamName(finalMatch, aWins ? 'b' : 'a');
+
+          let winnerPids = (aWins ? finalMatch.team_a_players : finalMatch.team_b_players) || [];
+          let runnerUpPids = (aWins ? finalMatch.team_b_players : finalMatch.team_a_players) || [];
+
+          assignBonusForTeam(winnerName, winnerPids, group?.tournament_win_bonus || 0, "1° Posto", tName);
+          assignBonusForTeam(runnerUpName, runnerUpPids, group?.tournament_2nd_bonus || 0, "2° Posto", tName);
+
+          if (winnerName) usedTeamsInTournament.add(winnerName.trim().toLowerCase());
+          if (runnerUpName) usedTeamsInTournament.add(runnerUpName.trim().toLowerCase());
         }
 
         if (thirdPlaceMatch && thirdPlaceMatch.status === 'played') {
@@ -1016,56 +1349,90 @@ export const calculateStandings = async (groupId: string, playersData?: Player[]
           const pA = Number(thirdPlaceMatch.team_a_penalties || 0), pB = Number(thirdPlaceMatch.team_b_penalties || 0);
           const aWins = sA > sB || (sA === sB && pA > pB);
 
-          assignBonus(aWins ? thirdPlaceMatch.team_a_players : thirdPlaceMatch.team_b_players, group?.tournament_3rd_bonus || 0, "3° Posto", tName);
-          assignBonus(aWins ? thirdPlaceMatch.team_b_players : thirdPlaceMatch.team_a_players, group?.tournament_4th_bonus || 0, "4° Posto", tName);
-        } else if (linkedGroupObj?.tournament_3rd_team_name?.trim() || linkedGroupObj?.tournament_4th_team_name?.trim()) {
-          // Fallback manuale per 3° e 4° posto (se inserito nome reale e non stringa vuota)
-          const getAllTeamPlayers = (teamName: string) => {
-             const cleanTarget = teamName.trim().toLowerCase();
-             const pids = new Set<string>();
-             linkedMatches.forEach(mx => {
-                if (mx.team_a_name?.trim().toLowerCase() === cleanTarget) mx.team_a_players?.forEach(p => pids.add(String(p).trim()));
-                if (mx.team_b_name?.trim().toLowerCase() === cleanTarget) mx.team_b_players?.forEach(p => pids.add(String(p).trim()));
-             });
-             return Array.from(pids);
-          };
+          const thirdName = resolveLinkedTeamName(thirdPlaceMatch, aWins ? 'a' : 'b');
+          const fourthName = resolveLinkedTeamName(thirdPlaceMatch, aWins ? 'b' : 'a');
 
+          let thirdPids = (aWins ? thirdPlaceMatch.team_a_players : thirdPlaceMatch.team_b_players) || [];
+          let fourthPids = (aWins ? thirdPlaceMatch.team_b_players : thirdPlaceMatch.team_a_players) || [];
+
+          if (thirdName && !usedTeamsInTournament.has(thirdName.trim().toLowerCase())) {
+            assignBonusForTeam(thirdName, thirdPids, group?.tournament_3rd_bonus || 0, "3° Posto", tName);
+            usedTeamsInTournament.add(thirdName.trim().toLowerCase());
+          }
+          if (fourthName && !usedTeamsInTournament.has(fourthName.trim().toLowerCase())) {
+            assignBonusForTeam(fourthName, fourthPids, group?.tournament_4th_bonus || 0, "4° Posto", tName);
+            usedTeamsInTournament.add(fourthName.trim().toLowerCase());
+          }
+        } else if (linkedGroupObj?.tournament_3rd_team_name?.trim() || linkedGroupObj?.tournament_4th_team_name?.trim()) {
           if (linkedGroupObj.tournament_3rd_team_name?.trim()) {
-            assignBonus(getAllTeamPlayers(linkedGroupObj.tournament_3rd_team_name), group?.tournament_3rd_bonus || 0, "3° Posto", tName);
+            const t3 = linkedGroupObj.tournament_3rd_team_name.trim();
+            if (!usedTeamsInTournament.has(t3.toLowerCase())) {
+              assignBonusForTeam(t3, [], group?.tournament_3rd_bonus || 0, "3° Posto", tName);
+              usedTeamsInTournament.add(t3.toLowerCase());
+            }
           }
           if (linkedGroupObj.tournament_4th_team_name?.trim()) {
-            assignBonus(getAllTeamPlayers(linkedGroupObj.tournament_4th_team_name), group?.tournament_4th_bonus || 0, "4° Posto", tName);
+            const t4 = linkedGroupObj.tournament_4th_team_name.trim();
+            if (!usedTeamsInTournament.has(t4.toLowerCase())) {
+              assignBonusForTeam(t4, [], group?.tournament_4th_bonus || 0, "4° Posto", tName);
+              usedTeamsInTournament.add(t4.toLowerCase());
+            }
           }
         } else {
-           // LOGICA DI INTUITO (Merito): Calcolo classifica globale torneo basata sulla fase a gironi
-           const teamStats: Record<string, any> = {};
-           linkedMatches.filter(m => (!m.match_phase || m.match_phase === 'group') && m.status === 'played').forEach(m => {
-             const setup = (name: string, pids: string[]) => {
-               const clean = name.trim();
-               if (!teamStats[clean]) teamStats[clean] = { name: clean, points: 0, gf: 0, gs: 0, played: 0, players: new Set() };
-               pids.forEach(p => teamStats[clean].players.add(String(p).trim()));
-             };
-             setup(m.team_a_name, m.team_a_players); setup(m.team_b_name, m.team_b_players);
-             const sA = Number(m.team_a_score), sB = Number(m.team_b_score);
-             const nameA = m.team_a_name.trim(), nameB = m.team_b_name.trim();
-             teamStats[nameA].gf += sA; teamStats[nameA].gs += sB; teamStats[nameA].played++;
-             teamStats[nameB].gf += sB; teamStats[nameB].gs += sA; teamStats[nameB].played++;
-             if (sA > sB) teamStats[nameA].points += 3;
-             else if (sB > sA) teamStats[nameB].points += 3;
-             else { teamStats[nameA].points += 1; teamStats[nameB].points += 1; }
+           // Assegnazione automatica 3° e 4° posto per i perdenti delle semifinali
+           const semiMatches = linkedMatches.filter(m =>
+             m.status === 'played' && (
+               m.match_phase === 'semifinal' ||
+               (m.description?.toLowerCase().includes('semi') && !m.description?.toLowerCase().includes('finalissim'))
+             )
+           );
+
+           const semiLoserNames: string[] = [];
+           semiMatches.forEach(m => {
+             const sA = Number(m.team_a_score || 0), sB = Number(m.team_b_score || 0);
+             const pA = Number(m.team_a_penalties || 0), pB = Number(m.team_b_penalties || 0);
+             const aWins = sA > sB || (sA === sB && pA > pB);
+
+             const loserName = resolveLinkedTeamName(m, aWins ? 'b' : 'a');
+             if (loserName && !loserName.toLowerCase().startsWith('vincitore') && !loserName.toLowerCase().startsWith('squadra')) {
+               const cleanLoser = loserName.trim().toLowerCase();
+               if (!usedTeamsInTournament.has(cleanLoser) && !semiLoserNames.includes(loserName)) {
+                 semiLoserNames.push(loserName);
+               }
+             }
            });
 
-           const sortedTournament = Object.values(teamStats).sort((a: any, b: any) => {
-             const avgA = a.points / (a.played || 1), avgB = b.points / (b.played || 1);
-             if (Math.abs(avgB - avgA) > 0.001) return avgB - avgA;
-             return (b.gf - b.gs) - (a.gf - a.gs) || b.gf - a.gf;
-           });
+           if (semiLoserNames.length > 0) {
+             const teamStats: Record<string, any> = {};
+             linkedMatches.filter(m => (!m.match_phase || m.match_phase === 'group') && m.status === 'played').forEach(m => {
+               const setup = (name: string) => {
+                 const clean = name.trim();
+                 if (!teamStats[clean]) teamStats[clean] = { name: clean, points: 0, gf: 0, gs: 0, played: 0 };
+               };
+               setup(m.team_a_name); setup(m.team_b_name);
+               const sA = Number(m.team_a_score || 0), sB = Number(m.team_b_score || 0);
+               const nameA = m.team_a_name.trim(), nameB = m.team_b_name.trim();
+               if (teamStats[nameA]) { teamStats[nameA].gf += sA; teamStats[nameA].gs += sB; teamStats[nameA].played++; }
+               if (teamStats[nameB]) { teamStats[nameB].gf += sB; teamStats[nameB].gs += sA; teamStats[nameB].played++; }
+               if (sA > sB) { if (teamStats[nameA]) teamStats[nameA].points += 3; }
+               else if (sB > sA) { if (teamStats[nameB]) teamStats[nameB].points += 3; }
+               else { if (teamStats[nameA]) teamStats[nameA].points += 1; if (teamStats[nameB]) teamStats[nameB].points += 1; }
+             });
 
-           if (sortedTournament.length >= 3) {
-             assignBonus(Array.from(sortedTournament[2].players), group?.tournament_3rd_bonus || 0, "3° Posto (Merito)", tName);
-           }
-           if (sortedTournament.length >= 4) {
-             assignBonus(Array.from(sortedTournament[3].players), group?.tournament_4th_bonus || 0, "4° Posto (Merito)", tName);
+             semiLoserNames.sort((a, b) => {
+               const stA = teamStats[a.trim()] || { points: 0, gf: 0, gs: 0 };
+               const stB = teamStats[b.trim()] || { points: 0, gf: 0, gs: 0 };
+               return (stB.points - stA.points) || ((stB.gf - stB.gs) - (stA.gf - stA.gs)) || (stB.gf - stA.gf);
+             });
+
+             if (semiLoserNames[0]) {
+               assignBonusForTeam(semiLoserNames[0], [], group?.tournament_3rd_bonus || 0, "3° Posto", tName);
+               usedTeamsInTournament.add(semiLoserNames[0].trim().toLowerCase());
+             }
+             if (semiLoserNames[1]) {
+               assignBonusForTeam(semiLoserNames[1], [], group?.tournament_4th_bonus || 0, "4° Posto", tName);
+               usedTeamsInTournament.add(semiLoserNames[1].trim().toLowerCase());
+             }
            }
         }
 
@@ -1102,10 +1469,7 @@ export const calculateStandings = async (groupId: string, playersData?: Player[]
                 else { teamStatsMap[m.team_a_name].points += 1; teamStatsMap[m.team_b_name].points += 1; }
               });
 
-              const sortedRank = Object.values(teamStatsMap).sort((a: any, b: any) => {
-                if (b.points !== a.points) return b.points - a.points;
-                return (b.g_for - b.g_against) - (a.g_for - a.g_against);
-              });
+              const sortedRank = Object.values(teamStatsMap).sort((a: any, b: any) => compareTournamentTeams(a, b, gironeMatches, linkedGroupObj));
 
               if (sortedRank.length > 0) {
                 assignBonus(sortedRank[0].players, groupWinnerBonus, `Vincitore Girone ${i}`, tName);
@@ -1114,18 +1478,64 @@ export const calculateStandings = async (groupId: string, playersData?: Player[]
           }
         }
 
-        // Calcolo bonus Individuali (Marcatori e Assist)
+        // Calcolo bonus Individuali (Marcatori, Assist e Portiere)
         const topScorerBonus = group?.tournament_top_scorer_bonus || 0;
         const topAssistantBonus = group?.tournament_top_assistant_bonus || 0;
+        const topGoalkeeperBonus = group?.tournament_top_goalkeeper_bonus || 0;
 
-        if (topScorerBonus > 0 || topAssistantBonus > 0) {
-          const tournamentStats: Record<string, { g: number, a: number }> = {};
+        if (topScorerBonus > 0 || topAssistantBonus > 0 || topGoalkeeperBonus > 0) {
+          const tournamentStats: Record<string, { g: number, a: number, gs: number, played: number, isGk: boolean }> = {};
           linkedMatches.filter(m => m.status === 'played').forEach(m => {
-            const allPids = [...m.team_a_players, ...m.team_b_players];
+            const allPids = new Set<string>();
+            (m.team_a_players || []).forEach(id => allPids.add(String(id).trim()));
+            (m.team_b_players || []).forEach(id => allPids.add(String(id).trim()));
+            if (m.goals) Object.keys(m.goals).forEach(id => allPids.add(String(id).trim()));
+            if (m.assists) Object.keys(m.assists).forEach(id => allPids.add(String(id).trim()));
+
+            const sA = Number(m.team_a_score || 0);
+            const sB = Number(m.team_b_score || 0);
+
+            // Identificazione portieri per le squadre
+            const teamAGks = (m.team_a_players || []).map(id => String(id).trim()).filter(tid => {
+              const lp = linkedPlayers.find(x => String(x.id).trim() === tid);
+              const mp = players.find(x => String(x.id).trim() === tid);
+              return (lp?.role === 'Portiere' || mp?.role === 'Portiere');
+            });
+
+            const teamBGks = (m.team_b_players || []).map(id => String(id).trim()).filter(tid => {
+              const lp = linkedPlayers.find(x => String(x.id).trim() === tid);
+              const mp = players.find(x => String(x.id).trim() === tid);
+              return (lp?.role === 'Portiere' || mp?.role === 'Portiere');
+            });
+
             allPids.forEach(tid => {
-              if (!tournamentStats[tid]) tournamentStats[tid] = { g: 0, a: 0 };
-              tournamentStats[tid].g += Number(m.goals?.[tid] || 0);
-              tournamentStats[tid].a += Number(m.assists?.[tid] || 0);
+              if (!tournamentStats[tid]) {
+                const lp = linkedPlayers.find(x => String(x.id).trim() === tid);
+                const mp = players.find(x => String(x.id).trim() === tid);
+                const isGk = (lp?.role === 'Portiere' || mp?.role === 'Portiere');
+                tournamentStats[tid] = { g: 0, a: 0, gs: 0, played: 0, isGk };
+              }
+
+              const pG = Number(m.goals?.[tid] || Object.entries(m.goals || {}).find(([k]) => String(k).trim() === tid)?.[1] || 0);
+              const pA = Number(m.assists?.[tid] || Object.entries(m.assists || {}).find(([k]) => String(k).trim() === tid)?.[1] || 0);
+              tournamentStats[tid].g += pG;
+              tournamentStats[tid].a += pA;
+
+              // Rilevamento gol subiti per portiere
+              const inTeamA = (m.team_a_players || []).some(id => String(id).trim() === tid);
+              const inTeamB = (m.team_b_players || []).some(id => String(id).trim() === tid);
+
+              if (inTeamA) {
+                if (teamAGks.length === 0 || teamAGks.includes(tid)) {
+                  tournamentStats[tid].gs += sB;
+                  tournamentStats[tid].played += 1;
+                }
+              } else if (inTeamB) {
+                if (teamBGks.length === 0 || teamBGks.includes(tid)) {
+                  tournamentStats[tid].gs += sA;
+                  tournamentStats[tid].played += 1;
+                }
+              }
             });
           });
 
@@ -1143,6 +1553,17 @@ export const calculateStandings = async (groupId: string, playersData?: Player[]
               if (maxA > 0) {
                 const topPids = statsArray.filter(([, s]) => s.a === maxA).map(([tid]) => tid);
                 assignBonus(topPids, topAssistantBonus, "Miglior Assistman", tName);
+              }
+            }
+            if (topGoalkeeperBonus > 0) {
+              const eligible = statsArray.filter(([, s]) => s.played > 0);
+              const gksOnly = eligible.filter(([, s]) => s.isGk);
+              const candidates = gksOnly.length > 0 ? gksOnly : eligible;
+
+              if (candidates.length > 0) {
+                const minGS = Math.min(...candidates.map(([, s]) => s.gs));
+                const topGkPids = candidates.filter(([, s]) => s.gs === minGS).map(([tid]) => tid);
+                assignBonus(topGkPids, topGoalkeeperBonus, "Miglior Portiere", tName);
               }
             }
           }
@@ -1173,7 +1594,23 @@ export const calculateStandings = async (groupId: string, playersData?: Player[]
     .forEach(m => {
     try {
       const sA = Number(m.team_a_score || 0), sB = Number(m.team_b_score || 0), isD = sA === sB, aW = sA > sB;
-      const proc = (pids: any[], s: number, os: number, win: boolean, cs: boolean) => {
+      const getPlayerStrInMatch = (rawPid: any) => {
+        const pidStr = String(typeof rawPid === 'object' ? (rawPid.id || rawPid.player_id || '') : rawPid).trim();
+        const override = (m as any).player_overrides?.[pidStr]?.strength;
+        if (override !== undefined && override !== null && !isNaN(Number(override))) {
+          return Number(override);
+        }
+        const p = players.find(x => String(x.id).trim() === pidStr);
+        return p ? Number(p.strength) : 5;
+      };
+
+      const teamAPlayers = m.team_a_players || [];
+      const teamBPlayers = m.team_b_players || [];
+
+      const totalStrA = Number(teamAPlayers.reduce((sum: number, rawPid: any) => sum + getPlayerStrInMatch(rawPid), 0).toFixed(1));
+      const totalStrB = Number(teamBPlayers.reduce((sum: number, rawPid: any) => sum + getPlayerStrInMatch(rawPid), 0).toFixed(1));
+
+      const proc = (pids: any[], s: number, os: number, win: boolean, cs: boolean, opponentTeamStr: number) => {
         if (!pids || !Array.isArray(pids)) return;
 
         const isLinked = (m as any).is_linked;
@@ -1209,6 +1646,7 @@ export const calculateStandings = async (groupId: string, playersData?: Player[]
           if (!isLinked) {
             // ASSEGNAZIONE PUNTI E TREND: Solo per match di campionato
             ps.played += matchWeight;
+            ps.total_opponent_strength = (ps.total_opponent_strength || 0) + opponentTeamStr;
             if (isD) {
               ps.drawn++;
               ps.points += Number(group?.points_draw ?? 1);
@@ -1267,19 +1705,20 @@ export const calculateStandings = async (groupId: string, playersData?: Player[]
 
         });
       };
-      proc(m.team_a_players, sA, sB, aW, sB === 0);
-      proc(m.team_b_players, sB, sA, !aW && !isD, sA === 0);
+      proc(m.team_a_players, sA, sB, aW, sB === 0, totalStrB);
+      proc(m.team_b_players, sB, sA, !aW && !isD, sA === 0, totalStrA);
     } catch (err) {
       console.warn("Errore processamento match:", err);
     }
   });
 
-  // Calcolo finale Incisività e Divisore Carriera:
+  // Calcolo finale Incisività, Divisore Carriera e Media Difficoltà Avversari:
   // Divisore = Partite Campionato + (Numero Tornei * Peso)
   const tournamentWeight = group?.tournament_match_weight || 1;
   Object.values(statsMap).forEach((ps: any) => {
     ps.career_divisor = ps.played + (ps.tournament_count * tournamentWeight);
     ps.incisivity = Number(((ps.individual_goals + ps.individual_assists) / (ps.career_divisor || 1)).toFixed(2));
+    ps.avg_opponent_strength = ps.played > 0 ? Number(((ps.total_opponent_strength || 0) / ps.played).toFixed(1)) : 0;
   });
 
   const compareStats = (a: PlayerStats, b: PlayerStats, criterion: string | undefined) => {
@@ -1327,6 +1766,87 @@ export const calculateStandings = async (groupId: string, playersData?: Player[]
   });
 };
 
+const evaluateTournamentTieBreaker = (a: any, b: any, criterion: string, matches: Match[], group: Group | null) => {
+  switch (criterion) {
+    case 'h2h': {
+      const h2hMatches = matches.filter(m =>
+        (m.status === 'played' || m.status === undefined) &&
+        ((m.team_a_name === a.name && m.team_b_name === b.name) ||
+         (m.team_a_name === b.name && m.team_b_name === a.name))
+      );
+      let aPts = 0, bPts = 0;
+      h2hMatches.forEach(m => {
+        const sA = Number(m.team_a_score || 0);
+        const sB = Number(m.team_b_score || 0);
+        if (m.team_a_name === a.name) {
+          if (sA > sB) aPts += (group?.points_win ?? 3);
+          else if (sA < sB) bPts += (group?.points_win ?? 3);
+          else { aPts += (group?.points_draw ?? 1); bPts += (group?.points_draw ?? 1); }
+        } else {
+          if (sA > sB) bPts += (group?.points_win ?? 3);
+          else if (sA < sB) aPts += (group?.points_win ?? 3);
+          else { aPts += (group?.points_draw ?? 1); bPts += (group?.points_draw ?? 1); }
+        }
+      });
+      if (aPts !== bPts) return bPts - aPts;
+
+      let aH2hDg = 0, bH2hDg = 0;
+      h2hMatches.forEach(m => {
+        const sA = Number(m.team_a_score || 0);
+        const sB = Number(m.team_b_score || 0);
+        if (m.team_a_name === a.name) {
+          aH2hDg += (sA - sB);
+          bH2hDg += (sB - sA);
+        } else {
+          bH2hDg += (sA - sB);
+          aH2hDg += (sB - sA);
+        }
+      });
+      if (aH2hDg !== bH2hDg) return bH2hDg - aH2hDg;
+      return 0;
+    }
+    case 'dg': {
+      const dgA = (a.g_for || 0) - (a.g_against || 0);
+      const dgB = (b.g_for || 0) - (b.g_against || 0);
+      return dgB - dgA;
+    }
+    case 'gf': {
+      return (b.g_for || 0) - (a.g_for || 0);
+    }
+    case 'gs': {
+      return (a.g_against || 0) - (b.g_against || 0); // Meno goal subiti
+    }
+    case 'won': {
+      return (b.won || 0) - (a.won || 0);
+    }
+    default:
+      return 0;
+  }
+};
+
+export const compareTournamentTeams = (a: any, b: any, matches: Match[] = [], group: Group | null = null) => {
+  if (b.points !== a.points) return b.points - a.points;
+
+  const t1 = group?.tournament_tie_breaker_1 || 'h2h';
+  const t2 = group?.tournament_tie_breaker_2 || 'dg';
+
+  const res1 = evaluateTournamentTieBreaker(a, b, t1, matches, group);
+  if (res1 !== 0) return res1;
+
+  const res2 = evaluateTournamentTieBreaker(a, b, t2, matches, group);
+  if (res2 !== 0) return res2;
+
+  const fallbacks = ['h2h', 'dg', 'gf', 'gs', 'won'];
+  for (const fb of fallbacks) {
+    if (fb !== t1 && fb !== t2) {
+      const resFb = evaluateTournamentTieBreaker(a, b, fb, matches, group);
+      if (resFb !== 0) return resFb;
+    }
+  }
+
+  return (a.name || '').localeCompare(b.name || '');
+};
+
 export const createFullBackup = async (groupId: string): Promise<string> => {
   const groups = await fetchGroups();
   const group = groups.find(g => g.id === groupId);
@@ -1345,7 +1865,7 @@ export const restoreFullBackup = async (groupId: string, jsonString: string): Pr
 
   if (group.storage_type === 'local') {
     await AsyncStorage.setItem(`players_${groupId}`, JSON.stringify(backup.players));
-    await AsyncStorage.setItem(`matches_${groupId}`, JSON.stringify(backup.matches));
+    await persistLocalMatches(groupId, backup.matches);
   } else {
     // 1. Pulizia Cloud
     await supabase.from('players').delete().eq('group_id', groupId);
@@ -1460,7 +1980,15 @@ export interface TeamResult {
   teams?: any[]; // Per supporto futuro torneo
 }
 
-export const generateTeams = async (playerIds: string[], matchType: number, groupId: string, numTeams: number = 2, previousTeamAIds?: string[], modifiedPlayers?: Player[]): Promise<TeamResult> => {
+export const generateTeams = async (
+  playerIds: string[],
+  matchType: number,
+  groupId: string,
+  numTeams: number = 2,
+  previousTeamAIds?: string[],
+  modifiedPlayers?: Player[],
+  captainIds?: string[]
+): Promise<TeamResult> => {
   const players = await fetchPlayers({ group_id: groupId });
 
   // Applichiamo le modifiche temporanee ai giocatori selezionati
@@ -1469,33 +1997,59 @@ export const generateTeams = async (playerIds: string[], matchType: number, grou
     return modified ? { ...p, role: modified.role, strength: modified.strength } : p;
   });
 
-  // Per N squadre (Torneo)
+  const validCaptainIds = captainIds || [];
+
+  // Per N squadre (Torneo o Campionato Multipartita)
   if (numTeams > 2) {
-    const groups = await fetchGroups();
-    const group = groups.find(g => g.id === groupId);
+    let numG = 1;
+    try {
+      const groups = await fetchGroups();
+      numG = groups.find(g => g.id === groupId)?.num_groups || 1;
+    } catch (e) {
+      console.warn("fetchGroups fallback in generateTeams", e);
+    }
+
     let bestTournamentResult: any = null;
     const iterations = 1000;
+
+    const captainsList: (Player | undefined)[] = validCaptainIds.map(id => selected.find(p => p.id === id));
 
     for (let i = 0; i < iterations; i++) {
       const teams: Player[][] = Array.from({ length: numTeams }, () => []);
       const teamStrengths: number[] = Array.from({ length: numTeams }, () => 0);
+
+      // Pre-assegniamo esattamente 1 Capitano per squadra! Nessun capitano può stare nella stessa squadra.
+      captainsList.forEach((cap, idx) => {
+        if (cap && idx < numTeams) {
+          teams[idx].push(cap);
+          teamStrengths[idx] += cap.strength;
+        }
+      });
+
+      const pool = selected.filter(p => !validCaptainIds.includes(p.id));
       const remaining: Player[] = [];
 
-      // 1. Distribuzione per Ruoli (Garantisce varietà e vincolo portieri)
+      // 1. Distribuzione per Ruoli (Garantisce varietà e vincolo portieri e capitani)
       ROLES.forEach(role => {
-        const inRole = selected.filter(p => p.role === role).sort(() => Math.random() - 0.5);
+        const inRole = pool.filter(p => p.role === role).sort(() => Math.random() - 0.5);
 
         // Mischiamo l'ordine delle squadre per ogni ruolo per una distribuzione equa
         const teamIndices = Array.from({ length: numTeams }, (_, i) => i).sort(() => Math.random() - 0.5);
 
-        inRole.forEach((p, i) => {
-          if (i < numTeams) {
-            // Primo giro: 1 giocatore per ruolo a ogni squadra (se disponibili)
-            const targetIdx = teamIndices[i];
+        inRole.forEach((p, idxInRole) => {
+          let targetIdx = -1;
+          for (let j = 0; j < numTeams; j++) {
+            const teamCandidateIdx = teamIndices[(idxInRole + j) % numTeams];
+            if (teams[teamCandidateIdx].length < matchType) {
+              if (p.role === 'Portiere' && teams[teamCandidateIdx].some(tp => tp.role === 'Portiere')) continue;
+              targetIdx = teamCandidateIdx;
+              break;
+            }
+          }
+          if (targetIdx !== -1) {
             teams[targetIdx].push(p);
             teamStrengths[targetIdx] += p.strength;
           } else {
-            // Gli eccedenti vanno nel pool per il bilanciamento forza
             remaining.push(p);
           }
         });
@@ -1522,7 +2076,6 @@ export const generateTeams = async (playerIds: string[], matchType: number, grou
           teams[targetIdx].push(p);
           teamStrengths[targetIdx] += p.strength;
         } else {
-          // Fallback di emergenza se un giocatore (es. portiere in eccesso) non ha trovato posto
           let fallbackIdx = -1;
           let minFallbackS = Infinity;
           for (let j = 0; j < numTeams; j++) {
@@ -1550,6 +2103,17 @@ export const generateTeams = async (playerIds: string[], matchType: number, grou
       }
     }
 
+    if (!bestTournamentResult) {
+      const fallbackTeams: Player[][] = Array.from({ length: numTeams }, () => []);
+      const fallbackStrengths: number[] = Array.from({ length: numTeams }, () => 0);
+      selected.forEach((p, idx) => {
+        const teamIdx = idx % numTeams;
+        fallbackTeams[teamIdx].push(p);
+        fallbackStrengths[teamIdx] += p.strength;
+      });
+      bestTournamentResult = { teams: fallbackTeams, teamStrengths: fallbackStrengths, diff: 0 };
+    }
+
     const roleOrder: Record<string, number> = { 'Portiere': 1, 'Difensore': 2, 'Mediana': 3, 'Attaccante': 4 };
     const sortPlayers = (list: Player[]) => [...list].sort((a, b) => (roleOrder[a.role] || 99) - (roleOrder[b.role] || 99) || b.strength - a.strength);
 
@@ -1564,7 +2128,6 @@ export const generateTeams = async (playerIds: string[], matchType: number, grou
       key: String.fromCharCode(97 + idx) // a, b, c...
     }));
 
-    const numG = group?.num_groups || 1;
     const teamsPerGroup = Math.ceil(finalTeams.length / numG);
 
     const teamsWithGroups = finalTeams.map((t: any, idx: number) => ({
@@ -1590,24 +2153,30 @@ export const generateTeams = async (playerIds: string[], matchType: number, grou
   // Logica classica per 2 squadre (Campionato)
   let bestResult: { tA: Player[], tB: Player[], sA: number, sB: number, diff: number, score: number } | null = null;
 
-  // Tentativi multipli per trovare il miglior bilanciamento possibile (minimo scarto)
+  const captainA = selected.find(p => p.id === validCaptainIds[0]);
+  const captainB = selected.find(p => p.id === validCaptainIds[1]);
+
   const iterations = 800;
   for (let i = 0; i < iterations; i++) {
     const teamA: Player[] = [], teamB: Player[] = [];
     let sA = 0, sB = 0;
+
+    if (captainA) { teamA.push(captainA); sA += captainA.strength; }
+    if (captainB) { teamB.push(captainB); sB += captainB.strength; }
+
+    const pool = selected.filter(p => !validCaptainIds.includes(p.id));
     const remaining: Player[] = [];
 
-    // 1. Distribuzione per Ruoli (Garantisce almeno 1 per ruolo se disponibili >= 2)
     ROLES.forEach(role => {
-      const inRole = selected.filter(p => p.role === role).sort(() => Math.random() - 0.5);
+      const inRole = pool.filter(p => p.role === role).sort(() => Math.random() - 0.5);
 
-      // Distribuiamo a coppie nei team A e B
       while (inRole.length >= 2) {
         const p1 = inRole.pop()!;
         const p2 = inRole.pop()!;
 
-        // Alterniamo la squadra a cui assegnare il primo della coppia per varietà
-        if (Math.random() > 0.5) {
+        const targetA = teamA.length < teamB.length || (teamA.length === teamB.length && sA <= sB);
+
+        if (targetA) {
           teamA.push(p1); sA += p1.strength;
           teamB.push(p2); sB += p2.strength;
         } else {
@@ -1616,13 +2185,10 @@ export const generateTeams = async (playerIds: string[], matchType: number, grou
         }
       }
 
-      // Se avanza un giocatore spaiato in quel ruolo, va nel pool dei "rimanenti"
       if (inRole.length === 1) remaining.push(inRole[0]);
     });
 
-    // 2. Distribuzione dei Rimanenti (Pool greedy per bilanciare forza e numero)
     remaining.sort((a, b) => b.strength - a.strength).forEach(p => {
-      // Priorità a chi ha meno giocatori o, a parità di numero, a chi ha meno forza
       const targetA = teamA.length < teamB.length || (teamA.length === teamB.length && sA <= sB);
 
       if (targetA) {
@@ -1727,25 +2293,10 @@ export const exportPlayersExcel = async (groupId: string) => {
 };
 
 export const generateTournamentSchedule = async (teams: any[], groupId: string, numGroups: number = 1, location?: string, startDate?: Date) => {
-  // 1. Pulizia preventiva: eliminiamo tutte le partite del girone esistenti
-  // per evitare duplicati in caso di rigenerazione (es. cambio nomi squadre)
-  const groups = await fetchGroups();
-  const group = groups.find(g => g.id === groupId);
-  if (group) {
-    if (group.storage_type === 'local') {
-      const existingMatches = await fetchMatches(groupId);
-      // Teniamo solo le partite che NON sono della fase a gironi (es. knockout)
-      const remainingMatches = existingMatches.filter(m => m.match_phase !== 'group' && m.match_phase !== undefined);
-      await AsyncStorage.setItem(`matches_${groupId}`, JSON.stringify(remainingMatches));
-    } else {
-      await setNeedsSync(groupId);
-      // Eliminiamo solo i match della fase group dal cloud
-      await supabase.from('matches').delete().eq('group_id', groupId).eq('match_phase', 'group');
-    }
-  }
-
+  const safeGroupId = String(groupId).trim();
+  const safeNumGroups = Math.max(1, Number(numGroups) || 1);
   const generatedMatches: any[] = [];
-  const baseDate = startDate instanceof Date ? startDate : new Date();
+  const baseDate = startDate instanceof Date && !isNaN(startDate.getTime()) ? startDate : new Date();
 
   const createRoundRobin = (groupTeams: any[], gNum: number) => {
     const n = groupTeams.length;
@@ -1770,11 +2321,11 @@ export const generateTournamentSchedule = async (teams: any[], groupId: string, 
 
         if (t1 && t2) {
           generatedMatches.push({
-            group_id: groupId,
+            group_id: safeGroupId,
             // Aggiungiamo 20 min tra le giornate e 1 min tra i match della stessa giornata
             date: new Date(baseDate.getTime() + (round * 20 + match) * 60000).toISOString(),
-            team_a_players: t1.players.map((p: any) => p.id),
-            team_b_players: t2.players.map((p: any) => p.id),
+            team_a_players: (t1.players || []).map((p: any) => p.id),
+            team_b_players: (t2.players || []).map((p: any) => p.id),
             team_a_score: 0,
             team_b_score: 0,
             team_a_name: t1.name,
@@ -1798,71 +2349,196 @@ export const generateTournamentSchedule = async (teams: any[], groupId: string, 
     }
   };
 
-  const hasManualGroups = teams.some(t => t.assigned_group !== undefined);
-
-  if (hasManualGroups) {
-    for (let g = 1; g <= numGroups; g++) {
-      const groupTeams = teams.filter(t => t.assigned_group === g);
-      createRoundRobin(groupTeams, g);
-    }
+  if (safeNumGroups === 1) {
+    createRoundRobin(teams, 1);
   } else {
-    const teamsPerGroup = Math.ceil(teams.length / numGroups);
-    for (let g = 0; g < numGroups; g++) {
-      const groupTeams = teams.slice(g * teamsPerGroup, (g + 1) * teamsPerGroup);
-      createRoundRobin(groupTeams, g + 1);
+    const hasManualGroups = teams.some(t => t.assigned_group !== undefined && t.assigned_group !== null);
+
+    if (hasManualGroups) {
+      for (let g = 1; g <= safeNumGroups; g++) {
+        const groupTeams = teams.filter(t => Number(t.assigned_group || 1) === g);
+        createRoundRobin(groupTeams, g);
+      }
+    } else {
+      const teamsPerGroup = Math.ceil(teams.length / safeNumGroups);
+      for (let g = 0; g < safeNumGroups; g++) {
+        const groupTeams = teams.slice(g * teamsPerGroup, (g + 1) * teamsPerGroup);
+        createRoundRobin(groupTeams, g + 1);
+      }
     }
   }
 
-  for (const m of generatedMatches) {
-    await saveMatchResult(m);
+  if (generatedMatches.length === 0) {
+    throw new Error('Impossibile generare il calendario: verifica che ogni girone abbia almeno 2 squadre.');
+  }
+
+  // 1. Pulizia preventiva delle partite della fase a gironi (solo dopo aver verificato che ci siano nuovi match)
+  const groups = await fetchGroups();
+  const group = groups.find(g => String(g.id).trim() === safeGroupId);
+  const existingMatches = await fetchMatches(safeGroupId);
+  const nonGroupMatches = existingMatches.filter(m => m.match_phase !== 'group' && m.match_phase !== undefined);
+
+  if (group?.storage_type === 'cloud') {
+    await setNeedsSync(safeGroupId);
+    await supabase.from('matches').delete().eq('group_id', safeGroupId).eq('match_phase', 'group');
+  }
+
+  // Prepara i match generati assegnando ad ognuno un ID univoco locale
+  const matchesToInsert = generatedMatches.map(m => ({
+    ...m,
+    id: `local_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 9)}`
+  }));
+
+  let finalMatches: Match[] = [...matchesToInsert, ...nonGroupMatches];
+  await persistLocalMatches(safeGroupId, finalMatches);
+
+  // Se il gruppo è in Cloud, inseriamo tutti i match generati su Supabase lasciando generare gli UUID al DB
+  if (group?.storage_type === 'cloud') {
+    await setNeedsSync(safeGroupId);
+    const cloudRecords = matchesToInsert.map(m => ({
+      group_id: safeGroupId,
+      team_a_players: m.team_a_players,
+      team_b_players: m.team_b_players,
+      team_a_score: 0,
+      team_b_score: 0,
+      team_a_name: m.team_a_name,
+      team_b_name: m.team_b_name,
+      date: m.date,
+      goals: {},
+      assists: {},
+      team_a_own_goals: 0,
+      team_b_own_goals: 0,
+      description: m.description,
+      team_a_color: m.team_a_color || 'Bianca',
+      team_b_color: m.team_b_color || 'Rossa',
+      location: m.location || '',
+      status: 'scheduled',
+      match_phase: 'group',
+      tournament_group: m.tournament_group || 1,
+      team_a_penalties: 0,
+      team_b_penalties: 0,
+      team_a_placeholder: '',
+      team_b_placeholder: '',
+      exclude_def_bonus: false
+    }));
+
+    try {
+      let res = await supabase.from('matches').insert(cloudRecords).select();
+      if (res.error && res.error.message.includes('column') && res.error.message.includes('does not exist')) {
+        const fallbackRecords = cloudRecords.map(({ team_a_penalties, team_b_penalties, exclude_def_bonus, ...rest }) => rest);
+        res = await supabase.from('matches').insert(fallbackRecords).select();
+      }
+      if (!res.error && res.data && res.data.length > 0) {
+        const syncedGroupMatches = res.data.map((row: any, idx: number) => ({
+          ...matchesToInsert[idx],
+          ...row
+        }));
+        finalMatches = [...syncedGroupMatches, ...nonGroupMatches];
+        await persistLocalMatches(safeGroupId, finalMatches);
+      } else if (res.error) {
+        console.warn("Supabase batch insert error during schedule generation:", res.error.message);
+      }
+    } catch (e) {
+      console.error("Cloud tournament schedule save error:", e);
+    }
   }
 };
 
 export const scheduleBirthdayNotifications = async () => {
   try {
-    // 1. Controlla e richiedi i permessi (Fondamentale su Android 13+ e iOS)
+    if (Platform.OS === 'web') return;
+
+    // 1. Controlla e richiedi i permessi notifiche (POST_NOTIFICATIONS su Android 13+ e iOS)
     const { status: existingStatus } = await Notifications.getPermissionsAsync();
     let finalStatus = existingStatus;
 
     if (existingStatus !== 'granted') {
-      const { status } = await Notifications.requestPermissionsAsync();
+      const { status } = await Notifications.requestPermissionsAsync({
+        ios: { allowAlert: true, allowBadge: true, allowSound: true },
+      });
       finalStatus = status;
     }
 
-    if (finalStatus !== 'granted') return;
+    if (finalStatus !== 'granted') {
+      console.warn("Notification permissions not granted:", finalStatus);
+      return;
+    }
 
-    // Configura il canale per Android (Fondamentale per la visibilità)
+    // Configura il canale per Android (Fondamentale per la visibilità, priorità e suono)
     if (Platform.OS === 'android') {
       await Notifications.setNotificationChannelAsync('default', {
-        name: 'default',
+        name: 'Compleanni & Notifiche',
         importance: Notifications.AndroidImportance.MAX,
         vibrationPattern: [0, 250, 250, 250],
         lightColor: '#FF231F7C',
+        sound: 'default',
+        showBadge: true,
+        enableVibration: true,
+        enableLights: true,
       });
     }
 
-    // Cancella notifiche precedenti per evitare doppioni
+    // Cancella le notifiche programmate precedenti per evitare duplicati
     await Notifications.cancelAllScheduledNotificationsAsync();
 
     const groups = await fetchGroups();
-    for (const g of groups) {
-      const players = await fetchPlayers({ group_id: g.id });
-      for (const p of players) {
-        if (p.date_of_birth) {
-          const dob = new Date(p.date_of_birth);
-          const today = new Date();
+    const scheduledPlayerIds = new Set<string>();
+    const now = new Date();
+    const currentYear = now.getFullYear();
 
-          // Se è oggi il compleanno
-          if (dob.getDate() === today.getDate() && dob.getMonth() === today.getMonth()) {
+    for (const g of groups) {
+      if (g.show_birthday_notifications === false) continue;
+      const players = await fetchPlayers({ group_id: g.id });
+
+      for (const p of players) {
+        if (p.date_of_birth && !scheduledPlayerIds.has(p.id)) {
+          scheduledPlayerIds.add(p.id);
+
+          const parts = String(p.date_of_birth).split('T')[0].split('-');
+          if (parts.length < 3) continue;
+          const birthMonth = parseInt(parts[1], 10) - 1; // 0-11
+          const birthDay = parseInt(parts[2], 10);       // 1-31
+
+          // Calcola la data esatta del prossimo compleanno alle ore 08:00 AM
+          let nextBday = new Date(currentYear, birthMonth, birthDay, 8, 0, 0, 0);
+
+          // Se per quest'anno le 08:00 AM del compleanno sono già passate
+          if (nextBday.getTime() <= now.getTime()) {
+            // Se OGGI è il compleanno, invia subito la notifica con priorità massima
+            if (now.getMonth() === birthMonth && now.getDate() === birthDay) {
+              await Notifications.scheduleNotificationAsync({
+                identifier: `bday_today_${p.id}_${now.getTime()}`,
+                content: {
+                  title: "🎂 Buon Compleanno!",
+                  body: `Oggi è il compleanno di ${p.nickname}! Ricordati di fargli gli auguri! ⚽🎉`,
+                  data: { playerId: p.id, groupId: g.id },
+                  sound: true,
+                  priority: Notifications.AndroidNotificationPriority.MAX,
+                  channelId: 'default',
+                },
+                trigger: { seconds: 1 },
+              });
+            }
+            // Programma per l'anno prossimo alle 08:00 AM
+            nextBday = new Date(currentYear + 1, birthMonth, birthDay, 8, 0, 0, 0);
+          }
+
+          // Programma l'allarme esatto nel sistema operativo Android/iOS per il prossimo compleanno alle 08:00 AM
+          try {
             await Notifications.scheduleNotificationAsync({
+              identifier: `bday_exact_${p.id}`,
               content: {
                 title: "🎂 Buon Compleanno!",
-                body: `Oggi è il compleanno di ${p.nickname}! Auguri! ⚽`,
-                data: { playerId: p.id },
+                body: `Oggi è il compleanno di ${p.nickname}! Ricordati di fargli gli auguri! ⚽🎉`,
+                data: { playerId: p.id, groupId: g.id },
                 sound: true,
+                priority: Notifications.AndroidNotificationPriority.MAX,
+                channelId: 'default',
               },
-              trigger: null, // Subito
+              trigger: nextBday,
             });
+          } catch (trigErr) {
+            console.warn("Exact date trigger warning for:", p.nickname, trigErr);
           }
         }
       }
@@ -1874,3 +2550,120 @@ export const scheduleBirthdayNotifications = async () => {
 
 export const getBackgroundImage = async () => null;
 export const setBackgroundImage = async (uri: string | null) => {};
+
+const fetchImageAsDataUrlWeb = async (url: string, timeoutMs = 20000): Promise<string> => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const blob = await res.blob();
+    const mime = res.headers.get('content-type') || blob.type || '';
+    if (mime && (mime.startsWith('text/') || mime.includes('json'))) {
+      throw new Error(`Invalid image content-type: ${mime}`);
+    }
+    if (!blob || blob.size < 100) {
+      throw new Error('Empty image response');
+    }
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === 'string' && reader.result.length > 100) {
+          resolve(reader.result);
+        } else {
+          reject(new Error('Impossibile convertire lo stemma.'));
+        }
+      };
+      reader.onerror = () => reject(new Error('Errore lettura immagine.'));
+      reader.readAsDataURL(blob);
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+export const generateAiTeamLogo = async (userPrompt: string): Promise<string> => {
+  const cleanPrompt = userPrompt.trim().replace(/[\r\n]+/g, ' ');
+  const enhancedPrompt = `Professional sports team crest emblem badge, ${cleanPrompt}, vector art, 8k resolution, centered, vibrant colors, no text errors`;
+  const encoded = encodeURIComponent(enhancedPrompt);
+  const seed = Math.floor(Math.random() * 1000000);
+
+  const imageUrl = `https://image.pollinations.ai/prompt/${encoded}?model=flux&width=128&height=128&nologo=true&seed=${seed}&key=pollinations`;
+  const seedVal = encodeURIComponent(cleanPrompt + '_' + seed);
+  const styleTypes = ['shapes', 'identicon', 'bottts', 'icons', 'initials'];
+  const stylePicked = styleTypes[seed % styleTypes.length];
+  const fallbackUrl = `https://api.dicebear.com/7.x/${stylePicked}/png?seed=${seedVal}&size=128&backgroundColor=007aff,ff3b30,34c759,ffd60a,5856d6`;
+
+  if (Platform.OS === 'web') {
+    // 1. TENTATIVO 1 SU WEB: Pollinations AI via fetch (senza header User-Agent vietato dai browser)
+    try {
+      return await fetchImageAsDataUrlWeb(imageUrl, 25000);
+    } catch (e) {
+      console.warn("Pollinations AI web attempt skipped/fallback:", e);
+    }
+
+    // 2. FALLBACK SU WEB: Dicebear PNG/SVG via fetch
+    return await fetchImageAsDataUrlWeb(fallbackUrl, 15000);
+  }
+
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+    'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8'
+  };
+
+  // 1. TENTATIVO 1 NATIVE: Pollinations AI Image Generator
+  try {
+    const fileUri = (FileSystem.documentDirectory || FileSystem.cacheDirectory || '') + `ai_logo_${Date.now()}_${seed}.png`;
+    const dlRes = await FileSystem.downloadAsync(imageUrl, fileUri, { headers });
+
+    if (dlRes.status === 200) {
+      const base64Data = await FileSystem.readAsStringAsync(dlRes.uri, {
+        encoding: FileSystem.EncodingType.Base64
+      });
+      try { await FileSystem.deleteAsync(dlRes.uri, { idempotent: true }); } catch {}
+
+      if (base64Data && base64Data.length > 100) {
+        return `data:image/png;base64,${base64Data}`;
+      }
+    }
+  } catch (e) {
+    console.warn("Pollinations AI primary attempt skipped/fallback:", e);
+  }
+
+  // 2. FALLBACK GARANTITO AL 100%: Dicebear High Definition Vector Sports Emblem Generator
+  try {
+    const fallbackFileUri = (FileSystem.documentDirectory || FileSystem.cacheDirectory || '') + `ai_logo_fb_${Date.now()}.png`;
+    const fbDlRes = await FileSystem.downloadAsync(fallbackUrl, fallbackFileUri);
+
+    if (fbDlRes.status === 200) {
+      const base64Data = await FileSystem.readAsStringAsync(fbDlRes.uri, {
+        encoding: FileSystem.EncodingType.Base64
+      });
+      try { await FileSystem.deleteAsync(fbDlRes.uri, { idempotent: true }); } catch {}
+
+      if (base64Data && base64Data.length > 100) {
+        return `data:image/png;base64,${base64Data}`;
+      }
+    }
+  } catch (e) {
+    console.warn("Dicebear fallback download failed:", e);
+  }
+
+  // 3. ULTIMA RISERVA CON DIRECT FETCH
+  const finalRes = await fetch(fallbackUrl);
+  const blob = await finalRes.blob();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string' && reader.result.length > 100) {
+        resolve(reader.result);
+      } else {
+        reject(new Error('Impossibile caricare lo stemma.'));
+      }
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+};
