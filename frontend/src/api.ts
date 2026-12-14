@@ -412,7 +412,7 @@ export const syncCloudData = async (groupId?: string): Promise<Group | null> => 
           const localPlayers: Player[] = existingLocal ? JSON.parse(existingLocal) : [];
 
           const mergedPlayers = pRes.data.map((cp: any) => {
-            const lp = localPlayers.find(p => p.id === cp.id);
+            const lp = localPlayers.find(p => p.id === cp.id || (p.nickname && cp.nickname && p.nickname.trim().toLowerCase() === cp.nickname.trim().toLowerCase()));
             return {
               ...cp,
               initial_strength: cp.initial_strength ?? lp?.initial_strength ?? cp.strength,
@@ -421,7 +421,19 @@ export const syncCloudData = async (groupId?: string): Promise<Group | null> => 
               form_trend: cp.form_trend || lp?.form_trend || 'neutral',
             };
           });
-          await AsyncStorage.setItem(`players_${safeGid}`, JSON.stringify(mergedPlayers));
+
+          // Deduplicazione per nickname per evitare doppioni tra local temporary id e Supabase UUID
+          const uniqueCloudMap = new Map<string, any>();
+          mergedPlayers.forEach(p => {
+            if (!p.nickname) return;
+            const nickKey = p.nickname.trim().toLowerCase();
+            const existing = uniqueCloudMap.get(nickKey);
+            if (!existing || (p.id && p.id.length > 20 && (!existing.id || existing.id.length <= 20))) {
+              uniqueCloudMap.set(nickKey, p);
+            }
+          });
+
+          await AsyncStorage.setItem(`players_${safeGid}`, JSON.stringify(Array.from(uniqueCloudMap.values())));
         }
 
         await AsyncStorage.removeItem(`needs_sync_${safeGid}`);
@@ -665,7 +677,23 @@ export const fetchPlayers = async (params: { group_id: string; search?: string; 
     };
   }));
 
-  let filtered = mapped;
+  const uniqueMap = new Map<string, any>();
+  mapped.forEach(p => {
+    if (!p.nickname) return;
+    const nickKey = p.nickname.trim().toLowerCase();
+    const existing = uniqueMap.get(nickKey);
+    if (!existing || (p.id && String(p.id).length > 20 && (!existing.id || String(existing.id).length <= 20))) {
+      uniqueMap.set(nickKey, p);
+    }
+  });
+
+  const deduplicated = Array.from(uniqueMap.values());
+  if (deduplicated.length < mapped.length) {
+    // Svuotiamo i duplicati residui anche dall'AsyncStorage locale
+    await AsyncStorage.setItem(`players_${params.group_id}`, JSON.stringify(deduplicated));
+  }
+
+  let filtered = deduplicated;
   if (params.search) filtered = filtered.filter(p => p.nickname.toLowerCase().includes(params.search!.toLowerCase()));
   if (params.role) filtered = filtered.filter(p => p.role === params.role);
   return filtered;
@@ -686,12 +714,13 @@ export const savePlayer = async (player: Partial<Player> & { group_id: string })
     throw new Error(`Esiste già un giocatore con il nickname "${player.nickname}" in questo gruppo.`);
   }
 
-  const existingPlayer = players.find(p => p.id === player.id);
+  const existingPlayer = players.find(p => p.id === player.id || (player.nickname && p.nickname?.toLowerCase().trim() === player.nickname.toLowerCase().trim()));
   const initialStr = player.initial_strength ?? existingPlayer?.initial_strength ?? player.strength;
 
-  const playerWithId = {
+  let playerWithId = {
+    ...existingPlayer,
     ...player,
-    id: player.id || Math.random().toString(36).substring(7),
+    id: player.id || existingPlayer?.id || Math.random().toString(36).substring(7),
     initial_strength: initialStr
   } as Player;
 
@@ -710,12 +739,6 @@ export const savePlayer = async (player: Partial<Player> & { group_id: string })
     }
   }
 
-  // Verifichiamo se il giocatore esiste già in QUESTO gruppo (per decidere se fare update o insert)
-  const exists = players.some(p => p.id === player.id);
-  const updatedLocal = exists ? players.map(p => p.id === player.id ? playerWithId : p) : [...players, playerWithId];
-
-  await AsyncStorage.setItem(`players_${player.group_id}`, JSON.stringify(updatedLocal));
-
   if (group?.storage_type === 'cloud') {
     await setNeedsSync(player.group_id);
     const dataToSave: any = {
@@ -733,9 +756,22 @@ export const savePlayer = async (player: Partial<Player> & { group_id: string })
       last_spider_score: playerWithId.last_spider_score,
       form_trend: playerWithId.form_trend || 'neutral'
     };
+
     try {
-      if (playerWithId.id && playerWithId.id.length > 20) await supabase.from('players').update(dataToSave).eq('id', playerWithId.id);
-      else await supabase.from('players').insert([dataToSave]);
+      if (playerWithId.id && playerWithId.id.length > 20) {
+        dataToSave.id = playerWithId.id;
+        await supabase.from('players').update(dataToSave).eq('id', playerWithId.id);
+      } else {
+        const { data: inserted, error: insertErr } = await supabase
+          .from('players')
+          .insert([dataToSave])
+          .select('*')
+          .single();
+
+        if (!insertErr && inserted?.id) {
+          playerWithId.id = inserted.id;
+        }
+      }
     } catch (e) {
       delete dataToSave.is_hidden;
       delete dataToSave.initial_strength;
@@ -743,11 +779,45 @@ export const savePlayer = async (player: Partial<Player> & { group_id: string })
       delete dataToSave.last_spider_score;
       delete dataToSave.form_trend;
       try {
-        if (playerWithId.id && playerWithId.id.length > 20) await supabase.from('players').update(dataToSave).eq('id', playerWithId.id);
-        else await supabase.from('players').insert([dataToSave]);
+        if (playerWithId.id && playerWithId.id.length > 20) {
+          await supabase.from('players').update(dataToSave).eq('id', playerWithId.id);
+        } else {
+          const { data: inserted } = await supabase
+            .from('players')
+            .insert([dataToSave])
+            .select('*')
+            .single();
+
+          if (inserted?.id) {
+            playerWithId.id = inserted.id;
+          }
+        }
       } catch (err) {}
     }
   }
+
+  // Verifichiamo se il giocatore existe già in QUESTO gruppo (per decidere se fare update o insert)
+  const existsIndex = players.findIndex(p => p.id === playerWithId.id || (p.nickname && playerWithId.nickname && p.nickname.toLowerCase().trim() === playerWithId.nickname.toLowerCase().trim()));
+  let updatedLocal: Player[];
+  if (existsIndex !== -1) {
+    updatedLocal = [...players];
+    updatedLocal[existsIndex] = playerWithId;
+  } else {
+    updatedLocal = [...players, playerWithId];
+  }
+
+  // Pulizia finale da duplicati di nickname prima di salvare
+  const uniqueLocalMap = new Map<string, Player>();
+  updatedLocal.forEach(p => {
+    if (!p.nickname) return;
+    const nickKey = p.nickname.trim().toLowerCase();
+    const existing = uniqueLocalMap.get(nickKey);
+    if (!existing || (p.id && String(p.id).length > 20 && (!existing.id || String(existing.id).length <= 20))) {
+      uniqueLocalMap.set(nickKey, p);
+    }
+  });
+
+  await AsyncStorage.setItem(`players_${player.group_id}`, JSON.stringify(Array.from(uniqueLocalMap.values())));
 };
 
 export const deletePlayer = async (playerId: string): Promise<void> => {

@@ -971,6 +971,18 @@ export default function GroupDetailScreen() {
     );
   };
 
+  const resetGenerationState = () => {
+    setTeams(null);
+    setTempPlayerOverrides({});
+    setSelectedIds(new Set());
+    setCaptainIds([]);
+    setCaptainStep(-1);
+    setManualStep(-1);
+    setMultiMatchModalIndex(0);
+    setTeamSearch('');
+    setSearchQuery('');
+  };
+
   const handleGenerateGirone = async () => {
     if (!teams) return;
     const teamsList = teams.teams || [
@@ -1014,7 +1026,7 @@ export default function GroupDetailScreen() {
     setGenerating(true);
     try {
       await generateTournamentSchedule(teamsList, groupId as string, numGroupsCount, matchLocation, matchDate);
-      setTeams(null);
+      resetGenerationState();
       setSelectedGirone(1);
       setActiveTab('matches');
       await loadData();
@@ -1093,6 +1105,8 @@ export default function GroupDetailScreen() {
     if (pIdx === -1) return;
 
     const playerToMove = sourceList[pIdx];
+    const isCap = (id: string) => (captainIds || []).includes(id);
+    const isMovingCaptain = isCap(playerToMove.id);
 
     // REGOLA FERREA PORTIERI: Se sposto un portiere, devo scambiarlo con il portiere avversario
     if (playerToMove.role === 'Portiere') {
@@ -1104,6 +1118,19 @@ export default function GroupDetailScreen() {
         targetList.splice(targetGkIdx, 1, playerToMove);
       } else {
         // Se per qualche motivo il target non ha portieri, sposto e basta (non dovrebbe succedere con generazione bilanciata)
+        sourceList.splice(pIdx, 1);
+        targetList.push(playerToMove);
+      }
+    } else if (isMovingCaptain) {
+      // REGOLA FERREA CAPITANI: Se sposto un capitano, devo scambiarlo con il capitano della squadra di destinazione
+      const targetCapIdx = targetList.findIndex(p => isCap(p.id));
+      if (targetCapIdx !== -1) {
+        // Scambio i due capitani
+        const targetCap = targetList[targetCapIdx];
+        sourceList.splice(pIdx, 1, targetCap);
+        targetList.splice(targetCapIdx, 1, playerToMove);
+      } else {
+        // Se la squadra di destinazione non ha un capitano, sposto e basta
         sourceList.splice(pIdx, 1);
         targetList.push(playerToMove);
       }
@@ -1710,8 +1737,7 @@ export default function GroupDetailScreen() {
       }
 
       setHasUnsyncedChanges(true);
-      setTeams(null);
-      setTempPlayerOverrides({});
+      resetGenerationState();
       Alert.alert('Successo', `${numMatches} sfide programmate con successo! Le trovi nei Risultati.`);
       loadData();
     } catch (e: any) {
@@ -1825,9 +1851,7 @@ export default function GroupDetailScreen() {
         handleOpenResultModal(undefined, nextIdx);
       } else {
         setShowResultModal(false);
-        setTeams(null);
-        setTempPlayerOverrides({});
-        setMultiMatchModalIndex(0);
+        resetGenerationState();
         loadData();
       }
     } catch (e: any) {
@@ -4345,7 +4369,7 @@ export default function GroupDetailScreen() {
                           <View style={styles.tpRight}>
                             <View style={[styles.pStrBadge, { backgroundColor: isDarkMode ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.05)', flexDirection: 'row', gap: sharing ? 6 : 8, paddingHorizontal: sharing ? 6 : 8, paddingVertical: sharing ? 2 : 4, borderRadius: 10 }]}>
                               <View style={{alignItems: 'center'}}><Text style={[styles.tpAge, dynamicStyles.subText, {fontSize: sharing ? 11 : 12, fontWeight: '700'}]}>{p.age}</Text><Text style={[styles.pStrLabel, {fontSize: 6}]}>ANNI</Text></View>
-                              {group?.show_spider_rating !== false && spiderScoresMap[p.id] !== undefined && spiderScoresMap[p.id] > 0 && (
+                              {group?.group_type !== 'tournament' && group?.show_spider_rating !== false && spiderScoresMap[p.id] !== undefined && spiderScoresMap[p.id] > 0 && (
                                 <>
                                   <View style={[styles.pDivider, dynamicStyles.divider, { height: 12 }]} />
                                   <View style={{alignItems: 'center'}}><Text style={[styles.pStrNum, { fontSize: sharing ? 12 : 14, fontWeight: '900', color: getScoreColor(spiderScoresMap[p.id]) }]}>{spiderScoresMap[p.id]}</Text><Text style={[styles.pStrLabel, {fontSize: 6, color: getScoreColor(spiderScoresMap[p.id]), fontWeight: '800'}]}>SPD</Text></View>
@@ -8898,7 +8922,7 @@ export default function GroupDetailScreen() {
     <SafeAreaView style={[styles.container, dynamicStyles.container]} edges={['top']}>
       <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1 }} enabled={!teams}>
         <View style={styles.header}>
-          <TouchableOpacity onPress={() => { if (teams) { setTeams(null); setTempPlayerOverrides({}); } else { router.back(); } }} style={styles.backBtn}>
+          <TouchableOpacity onPress={() => { if (teams) { resetGenerationState(); } else { router.back(); } }} style={styles.backBtn}>
             <Ionicons name="arrow-back" size={24} color={isDarkMode ? "#FFF" : "#007AFF"} />
           </TouchableOpacity>
           <Text style={[styles.headerTitle, dynamicStyles.text]} numberOfLines={1}>{teams ? 'Squadre' : (group?.name || 'Gruppo')}</Text>
@@ -9353,7 +9377,7 @@ export default function GroupDetailScreen() {
                           <Ionicons name={favoriteIds.has(item.id) ? "heart" : "heart-outline"} size={16} color={favoriteIds.has(item.id) ? "#FF2D55" : "#8E8E93"} />
                         </TouchableOpacity>
                         <View style={{alignItems: 'center'}}><Text style={[styles.pAge, dynamicStyles.subText, {fontSize: 11, fontWeight: '700'}]}>{item.age}</Text><Text style={styles.pStrLabel}>ANNI</Text></View>
-                        {group?.show_spider_rating !== false && spiderScoresMap[item.id] !== undefined && spiderScoresMap[item.id] > 0 && (
+                        {group?.group_type !== 'tournament' && group?.show_spider_rating !== false && spiderScoresMap[item.id] !== undefined && spiderScoresMap[item.id] > 0 && (
                           <>
                             <View style={[styles.pDivider, dynamicStyles.divider, { height: 12 }]} />
                             <View style={{alignItems: 'center'}}>
@@ -9487,7 +9511,7 @@ export default function GroupDetailScreen() {
                            <Ionicons name={favoriteIds.has(item.id) ? "heart" : "heart-outline"} size={16} color={favoriteIds.has(item.id) ? "#FF2D55" : "#8E8E93"} />
                          </TouchableOpacity>
                          <View style={{alignItems: 'center'}}><Text style={[styles.pAge, dynamicStyles.subText, {fontSize: 11, fontWeight: '700'}]}>{item.age}</Text><Text style={styles.pStrLabel}>ANNI</Text></View>
-                         {group?.show_spider_rating !== false && spiderScoresMap[item.id] !== undefined && spiderScoresMap[item.id] > 0 && (
+                         {group?.group_type !== 'tournament' && group?.show_spider_rating !== false && spiderScoresMap[item.id] !== undefined && spiderScoresMap[item.id] > 0 && (
                            <>
                              <View style={[styles.pDivider, dynamicStyles.divider, { height: 12 }]} />
                              <View style={{alignItems: 'center'}}>
