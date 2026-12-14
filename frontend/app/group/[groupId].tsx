@@ -980,7 +980,7 @@ export default function GroupDetailScreen() {
     setManualStep(-1);
     setMultiMatchModalIndex(0);
     setTeamSearch('');
-    setSearchQuery('');
+    setSearch('');
   };
 
   const handleGenerateGirone = async () => {
