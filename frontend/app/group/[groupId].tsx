@@ -2000,10 +2000,37 @@ export default function GroupDetailScreen() {
     }
   };
 
+  const downloadFileOnWeb = (content: string, fileName: string, mimeType: string) => {
+    const blob = new Blob([content], { type: `${mimeType};charset=utf-8;` });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.setAttribute('download', fileName);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const readTextFromFileAsset = async (asset: any): Promise<string> => {
+    if (Platform.OS === 'web') {
+      if (asset.file) {
+        return await asset.file.text();
+      }
+      const response = await fetch(asset.uri);
+      return await response.text();
+    }
+    return await FileSystem.readAsStringAsync(asset.uri);
+  };
+
   const handleCreateGroupBackup = async () => {
     try {
       const json = await createFullBackup(groupId as string);
       const fileName = `Easyliga_Backup_${group?.name.replace(/\s/g, '_')}_${new Date().toISOString().split('T')[0]}.json`;
+
+      if (Platform.OS === 'web') {
+        downloadFileOnWeb(json, fileName, 'application/json');
+        Alert.alert('Successo', 'Backup scaricato correttamente nel browser');
+        return;
+      }
 
       if (Platform.OS === 'android') {
         const permissions = await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync();
@@ -2026,14 +2053,15 @@ export default function GroupDetailScreen() {
 
   const handleRestoreGroupBackup = async () => {
     try {
-      const res = await DocumentPicker.getDocumentAsync({ type: 'application/json' });
-      if (!res.canceled) {
-        const json = await FileSystem.readAsStringAsync(res.assets[0].uri);
+      const res = await DocumentPicker.getDocumentAsync({ type: ['application/json', '*/*'] });
+      if (!res.canceled && res.assets && res.assets.length > 0) {
+        const json = await readTextFromFileAsset(res.assets[0]);
         await restoreFullBackup(groupId as string, json);
         Alert.alert('Successo', 'Dati ripristinati correttamente');
         loadData();
       }
     } catch (e) {
+      console.error(e);
       Alert.alert('Errore', 'Ripristino fallito. Assicurati che il file sia valido.');
     }
   };
@@ -2057,6 +2085,13 @@ export default function GroupDetailScreen() {
       ].join("\n");
 
       const fileName = `Giocatori_${group?.name.replace(/\s/g, '_')}.csv`;
+
+      if (Platform.OS === 'web') {
+        downloadFileOnWeb(csvContent, fileName, 'text/csv');
+        Alert.alert('Successo', 'Elenco giocatori scaricato correttamente in formato CSV');
+        return;
+      }
+
       const fileUri = FileSystem.cacheDirectory + fileName;
       await FileSystem.writeAsStringAsync(fileUri, csvContent, { encoding: FileSystem.EncodingType.UTF8 });
 
@@ -2079,6 +2114,7 @@ export default function GroupDetailScreen() {
         mimeType: 'text/csv'
       });
     } catch (e) {
+      console.error(e);
       Alert.alert('Errore', 'Esportazione fallita');
     }
   };
@@ -2086,13 +2122,13 @@ export default function GroupDetailScreen() {
   const handleImportPlayers = async () => {
     try {
       const res = await DocumentPicker.getDocumentAsync({
-        type: ['text/comma-separated-values', 'text/csv', 'application/csv']
+        type: ['text/comma-separated-values', 'text/csv', 'application/csv', '*/*']
       });
 
-      if (!res.canceled) {
+      if (!res.canceled && res.assets && res.assets.length > 0) {
         setImporting(true);
         const file = res.assets[0];
-        const content = await FileSystem.readAsStringAsync(file.uri);
+        const content = await readTextFromFileAsset(file);
 
         // Semplice parser CSV
         const lines = content.split('\n').map(l => l.trim()).filter(l => l.length > 0);
