@@ -2213,151 +2213,147 @@ export default function GroupDetailScreen() {
     Alert.alert('Link Copiato', `Il link di invito come ${type === 'admin' ? 'Amministratore' : 'Visualizzatore'} è stato copiato negli appunti.`);
   };
 
+  const shareOrDownloadImageOnWeb = async (dataUri: string, fileName: string) => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.canShare && navigator.share) {
+        const res = await fetch(dataUri);
+        const blob = await res.blob();
+        const file = new File([blob], fileName, { type: 'image/png' });
+
+        if (navigator.canShare({ files: [file] })) {
+          await navigator.share({
+            files: [file],
+            title: fileName,
+            text: 'Generato con Easyliga'
+          });
+          return;
+        }
+      }
+    } catch (err) {
+      console.log("Web Share API fallback to download:", err);
+    }
+
+    const link = document.createElement('a');
+    link.href = dataUri;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const captureAndShareViewShot = async (ref: React.RefObject<any>, fileName: string) => {
+    if (!ref.current) return;
+    try {
+      const uri = await (ref.current as any).capture();
+      if (Platform.OS === 'web') {
+        await shareOrDownloadImageOnWeb(uri, fileName);
+      } else {
+        await Sharing.shareAsync(uri);
+      }
+    } catch (e) {
+      console.error(e);
+      Alert.alert('Errore', 'Impossibile condividere l\'immagine');
+    }
+  };
+
   const handleShareImage = async () => {
     if (!viewShotRef.current) return;
     setSharing(true);
-    if (Platform.OS !== 'web') {
-      setTimeout(async () => {
-        try {
-          const uri = await (viewShotRef.current as any).capture();
-          await Sharing.shareAsync(uri);
-        } catch (e) {
-          Alert.alert('Errore', 'Impossibile condividere l\'immagine');
-        } finally {
-          setSharing(false);
-        }
-      }, 100);
-    }
+    setTimeout(async () => {
+      try {
+        await captureAndShareViewShot(viewShotRef, `Easyliga_Squadre_${group?.name?.replace(/\s/g, '_') || 'Gruppo'}.png`);
+      } finally {
+        setSharing(false);
+      }
+    }, 150);
   };
 
   const handleShareStandings = async () => {
     setSharingStandings(true);
-    if (Platform.OS !== 'web') {
-      setTimeout(async () => {
-        try {
-          if (standingsViewShotRef.current) {
-            const uri = await (standingsViewShotRef.current as any).capture();
-            await Sharing.shareAsync(uri);
-          }
-        } catch (e) {
-          Alert.alert('Errore', 'Impossibile condividere l\'immagine della classifica');
-        }
-      }, 500);
-    }
+    setTimeout(async () => {
+      try {
+        await captureAndShareViewShot(standingsViewShotRef, `Easyliga_Classifica_${group?.name?.replace(/\s/g, '_') || 'Gruppo'}.png`);
+      } finally {
+        setSharingStandings(false);
+      }
+    }, 500);
   };
 
   const handleShareTournamentStandings = async () => {
     setSharingTournamentStandings(true);
-    if (Platform.OS !== 'web') {
-      setTimeout(async () => {
-        try {
-          if (standingsViewShotRef.current) {
-            const uri = await (standingsViewShotRef.current as any).capture();
-            await Sharing.shareAsync(uri);
-          }
-        } catch (e) {
-          Alert.alert('Errore', 'Impossibile condividere l\'immagine della classifica');
-        }
-      }, 500);
-    }
+    setTimeout(async () => {
+      try {
+        await captureAndShareViewShot(standingsViewShotRef, `Easyliga_Classifica_Torneo_${group?.name?.replace(/\s/g, '_') || 'Gruppo'}.png`);
+      } finally {
+        setSharingTournamentStandings(false);
+      }
+    }, 500);
   };
 
   const handleShareBracket = async () => {
     setSharingBracket(true);
-    if (Platform.OS !== 'web') {
-      setTimeout(async () => {
-        try {
-          if (bracketViewShotRef.current) {
-            const uri = await (bracketViewShotRef.current as any).capture();
-            await Sharing.shareAsync(uri);
-          }
-        } catch (e) {
-          Alert.alert('Errore', 'Impossibile condividere l\'immagine del tabellone');
-        }
-      }, 500);
-    }
+    setTimeout(async () => {
+      try {
+        await captureAndShareViewShot(bracketViewShotRef, `Easyliga_Tabellone_${group?.name?.replace(/\s/g, '_') || 'Gruppo'}.png`);
+      } finally {
+        setSharingBracket(false);
+      }
+    }, 500);
   };
 
   const handleSharePodium = async () => {
     setSharingPodium(true);
-    if (Platform.OS !== 'web') {
-      setTimeout(async () => {
-        try {
-          if (podiumViewShotRef.current) {
-            const uri = await (podiumViewShotRef.current as any).capture();
-            await Sharing.shareAsync(uri);
-          }
-        } catch (e) {
-          Alert.alert('Errore', 'Impossibile condividere l\'immagine della graduatoria');
-        }
-      }, 500);
-    }
+    setTimeout(async () => {
+      try {
+        await captureAndShareViewShot(podiumViewShotRef, `Easyliga_Graduatoria_${group?.name?.replace(/\s/g, '_') || 'Gruppo'}.png`);
+      } finally {
+        setSharingPodium(false);
+      }
+    }, 500);
   };
 
   const handleShareMatchesList = async () => {
     setSharingMatchesList(true);
-    if (Platform.OS !== 'web') {
-      setTimeout(async () => {
-        try {
-          if (matchesListViewShotRef.current) {
-            const uri = await (matchesListViewShotRef.current as any).capture();
-            await Sharing.shareAsync(uri);
-          }
-        } catch (e) {
-          Alert.alert('Errore', 'Impossibile condividere l\'immagine del calendario');
-        }
-      }, 500);
-    }
+    setTimeout(async () => {
+      try {
+        await captureAndShareViewShot(matchesListViewShotRef, `Easyliga_Calendario_${group?.name?.replace(/\s/g, '_') || 'Gruppo'}.png`);
+      } finally {
+        setSharingMatchesList(false);
+      }
+    }, 500);
   };
 
   const handleSharePlayersList = async () => {
     setSharingPlayersList(true);
-    if (Platform.OS !== 'web') {
-      setTimeout(async () => {
-        try {
-          if (playersListViewShotRef.current) {
-            const uri = await (playersListViewShotRef.current as any).capture();
-            await Sharing.shareAsync(uri);
-          }
-        } catch (e) {
-          Alert.alert('Errore', 'Impossibile condividere l\'immagine della lista giocatori');
-        }
-      }, 500);
-    }
+    setTimeout(async () => {
+      try {
+        await captureAndShareViewShot(playersListViewShotRef, `Easyliga_Giocatori_${group?.name?.replace(/\s/g, '_') || 'Gruppo'}.png`);
+      } finally {
+        setSharingPlayersList(false);
+      }
+    }, 500);
   };
-
-
 
   const handleShareTeamDetails = async (team: any) => {
     setSharingTeamDetails(team);
-    if (Platform.OS !== 'web') {
-      setTimeout(async () => {
-        try {
-          if (teamDetailsViewShotRef.current) {
-            const uri = await (teamDetailsViewShotRef.current as any).capture();
-            await Sharing.shareAsync(uri);
-          }
-        } catch (e) {
-          Alert.alert('Errore', 'Impossibile condividere l\'immagine della squadra');
-        }
-      }, 500);
-    }
+    setTimeout(async () => {
+      try {
+        await captureAndShareViewShot(teamDetailsViewShotRef, `Easyliga_Squadra_${team?.name?.replace(/\s/g, '_') || 'Dettaglio'}.png`);
+      } finally {
+        setSharingTeamDetails(null);
+      }
+    }, 500);
   };
 
   const handleShareMatchStats = async (m: Match) => {
     setSharingMatch(m);
-    if (Platform.OS !== 'web') {
-      setTimeout(async () => {
-        try {
-          if (matchViewShotRef.current) {
-            const uri = await (matchViewShotRef.current as any).capture();
-            await Sharing.shareAsync(uri);
-          }
-        } catch (e) {
-          Alert.alert('Errore', 'Impossibile condividere l\'immagine del risultato');
-        }
-      }, 500);
-    }
+    setTimeout(async () => {
+      try {
+        await captureAndShareViewShot(matchViewShotRef, `Easyliga_Risultato_${m.team_a_name}_vs_${m.team_b_name}.png`);
+      } finally {
+        setSharingMatch(null);
+      }
+    }, 500);
   };
 
   const renderRoleFilter = (current: string | null, setter: (r: string | null) => void) => {

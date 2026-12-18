@@ -350,42 +350,74 @@ export default function PlayerDetailScreen() {
     ]);
   };
 
+  const shareOrDownloadImageOnWeb = async (dataUri: string, fileName: string) => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.canShare && navigator.share) {
+        const res = await fetch(dataUri);
+        const blob = await res.blob();
+        const file = new File([blob], fileName, { type: 'image/png' });
+
+        if (navigator.canShare({ files: [file] })) {
+          await navigator.share({
+            files: [file],
+            title: fileName,
+            text: 'Generato con Easyliga'
+          });
+          return;
+        }
+      }
+    } catch (err) {
+      console.log("Web Share API fallback to download:", err);
+    }
+
+    const link = document.createElement('a');
+    link.href = dataUri;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
   const handleShareStats = async () => {
     if (!player || !stats) return;
     setIsSharingProfile(true);
-    if (Platform.OS !== 'web') {
-      setTimeout(async () => {
-        try {
-          if (profileViewShotRef.current) {
-            const uri = await profileViewShotRef.current.capture();
+    setTimeout(async () => {
+      try {
+        if (profileViewShotRef.current) {
+          const uri = await profileViewShotRef.current.capture();
+          if (Platform.OS === 'web') {
+            await shareOrDownloadImageOnWeb(uri, `Easyliga_Profilo_${player.nickname}.png`);
+          } else {
             await Sharing.shareAsync(uri);
           }
-        } catch (e) {
-          Alert.alert('Errore', 'Impossibile condividere il profilo');
-        } finally {
-          setIsSharingProfile(false);
         }
-      }, 500);
-    }
+      } catch (e) {
+        Alert.alert('Errore', 'Impossibile condividere il profilo');
+      } finally {
+        setIsSharingProfile(false);
+      }
+    }, 500);
   };
 
   const handleShareComparison = async () => {
     if (!player || !comparisonPlayer || !stats || !comparisonStats) return;
     setIsSharingComparison(true);
-    if (Platform.OS !== 'web') {
-      setTimeout(async () => {
-        try {
-          if (comparisonViewShotRef.current) {
-            const uri = await comparisonViewShotRef.current.capture();
+    setTimeout(async () => {
+      try {
+        if (comparisonViewShotRef.current) {
+          const uri = await comparisonViewShotRef.current.capture();
+          if (Platform.OS === 'web') {
+            await shareOrDownloadImageOnWeb(uri, `Easyliga_Confronto_${player.nickname}_vs_${comparisonPlayer.nickname}.png`);
+          } else {
             await Sharing.shareAsync(uri);
           }
-        } catch (e) {
-          Alert.alert('Errore', 'Impossibile condividere il confronto');
-        } finally {
-          setIsSharingComparison(false);
         }
-      }, 500);
-    }
+      } catch (e) {
+        Alert.alert('Errore', 'Impossibile condividere il confronto');
+      } finally {
+        setIsSharingComparison(false);
+      }
+    }, 500);
   };
 
   const dynamicStyles = useMemo(() => ({
@@ -1333,7 +1365,7 @@ export default function PlayerDetailScreen() {
                   onPress={async () => {
                     try {
                       const uri = await (profileViewShotRef.current as any).capture();
-                      await Sharing.shareAsync(uri);
+                      await shareOrDownloadImageOnWeb(uri, `Easyliga_Profilo_${player?.nickname || 'Giocatore'}.png`);
                     } catch (e) { Alert.alert('Errore', 'Impossibile condividere'); }
                   }}
                   style={{ backgroundColor: '#34C759', paddingVertical: 10, paddingHorizontal: 25, borderRadius: 12, flexDirection: 'row', alignItems: 'center', gap: 8 }}
@@ -1452,7 +1484,7 @@ export default function PlayerDetailScreen() {
                   onPress={async () => {
                     try {
                       const uri = await (comparisonViewShotRef.current as any).capture();
-                      await Sharing.shareAsync(uri);
+                      await shareOrDownloadImageOnWeb(uri, `Easyliga_Confronto_${player?.nickname || 'P1'}_vs_${comparisonPlayer?.nickname || 'P2'}.png`);
                     } catch (e) { Alert.alert('Errore', 'Impossibile condividere'); }
                   }}
                   style={{ backgroundColor: '#34C759', paddingVertical: 10, paddingHorizontal: 25, borderRadius: 12, flexDirection: 'row', alignItems: 'center', gap: 8 }}
