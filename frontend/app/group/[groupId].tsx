@@ -8763,7 +8763,7 @@ export default function GroupDetailScreen() {
                         <Text style={[styles.teamName, dynamicStyles.text, { fontSize: 17 }]}>{t.name}</Text>
                         {isScheduled && (
                           <Text style={[styles.teamStatsSub, { fontSize: 10 }]}>
-                            {t.avgAge} Età Media • {t.avgStr} FRZ Media
+                            {t.avgAge} Età Media • {t.avgStr} {group?.use_dynamic_form ? 'FRZ EFF. Media' : 'FRZ Media'}
                           </Text>
                         )}
                       </View>
@@ -8777,7 +8777,7 @@ export default function GroupDetailScreen() {
                              minWidth: 45, alignItems: 'center'
                            }}>
                               <Text style={{ fontSize: 13, fontWeight: '900', color: t.hex.toUpperCase() === '#FFFFFF' ? (isDarkMode ? '#FFFFFF' : '#8E8E93') : t.hex }}>{t.totalStr}</Text>
-                              <Text style={{ fontSize: 6, fontWeight: '800', color: t.hex.toUpperCase() === '#FFFFFF' ? (isDarkMode ? '#AEAEB2' : '#8E8E93') : t.hex, marginTop: -2 }}>FRZ</Text>
+                              <Text style={{ fontSize: 6, fontWeight: '800', color: t.hex.toUpperCase() === '#FFFFFF' ? (isDarkMode ? '#AEAEB2' : '#8E8E93') : t.hex, marginTop: -2 }}>{group?.use_dynamic_form ? 'FRZ EFF.' : 'FRZ'}</Text>
                            </View>
                         </View>
                       ) : (
@@ -8798,6 +8798,8 @@ export default function GroupDetailScreen() {
                       const originalP = players.find(op => op.id === p.id) || p;
                       const isDynamic = group?.use_dynamic_form === true;
                       const trend = originalP.form_trend;
+                      const effVal = p.strength !== undefined ? Number(Number(p.strength).toFixed(1)) : (originalP.strength || 5);
+                      const strColor = isDynamic && trend === 'up' ? '#34C759' : isDynamic && trend === 'down' ? '#FF3B30' : dynamicStyles.text.color;
 
                       return (
                         <View key={p.id} style={[styles.teamPlayerRow, { paddingVertical: isScheduled ? 2 : 3 }]}>
@@ -8809,6 +8811,37 @@ export default function GroupDetailScreen() {
                             </View>
                             {isScheduled && <Text style={[styles.tpRole, { color: ROLE_COLORS[p.role], fontSize: 9 }]}>{p.role}</Text>}
                           </View>
+
+                          {isScheduled && (
+                            <View style={styles.tpRight}>
+                              <View style={[styles.pStrBadge, { backgroundColor: isDarkMode ? 'rgba(255,255,255,0.05)' : 'rgba(0,0,0,0.05)', flexDirection: 'row', gap: 6, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 10, alignItems: 'center' }]}>
+                                <View style={{ alignItems: 'center' }}>
+                                  <Text style={[styles.tpAge, dynamicStyles.subText, { fontSize: 11, fontWeight: '700' }]}>{p.age || originalP.age || 0}</Text>
+                                  <Text style={[styles.pStrLabel, { fontSize: 6 }]}>ANNI</Text>
+                                </View>
+                                {group?.group_type !== 'tournament' && group?.show_spider_rating !== false && spiderScoresMap[p.id] !== undefined && spiderScoresMap[p.id] > 0 && (
+                                  <>
+                                    <View style={[styles.pDivider, dynamicStyles.divider, { height: 12 }]} />
+                                    <View style={{ alignItems: 'center' }}>
+                                      <Text style={[styles.pStrNum, { fontSize: 12, fontWeight: '900', color: getScoreColor(spiderScoresMap[p.id]) }]}>
+                                        {spiderScoresMap[p.id]}
+                                      </Text>
+                                      <Text style={[styles.pStrLabel, { fontSize: 6, color: getScoreColor(spiderScoresMap[p.id]), fontWeight: '800' }]}>SPD</Text>
+                                    </View>
+                                  </>
+                                )}
+                                <View style={[styles.pDivider, dynamicStyles.divider, { height: 12 }]} />
+                                <View style={{ alignItems: 'center' }}>
+                                  <Text style={[styles.tpStrength, { fontSize: 13, fontWeight: '900', color: strColor }]}>
+                                    {effVal}
+                                  </Text>
+                                  <Text style={[styles.pStrLabel, { fontSize: 6, color: strColor }]}>
+                                    {isDynamic && trend && trend !== 'neutral' ? 'FRZ EFF.' : 'FRZ'}
+                                  </Text>
+                                </View>
+                              </View>
+                            </View>
+                          )}
                         {!isScheduled && (
                           <View style={{ flexDirection: 'row', gap: 0 }}>
                             <View style={{ width: 35, alignItems: 'center', justifyContent: 'center', flexDirection: 'row' }}>
