@@ -8830,15 +8830,6 @@ export default function GroupDetailScreen() {
                                     </View>
                                   </>
                                 )}
-                                <View style={[styles.pDivider, dynamicStyles.divider, { height: 12 }]} />
-                                <View style={{ alignItems: 'center' }}>
-                                  <Text style={[styles.tpStrength, { fontSize: 13, fontWeight: '900', color: strColor }]}>
-                                    {effVal}
-                                  </Text>
-                                  <Text style={[styles.pStrLabel, { fontSize: 6, color: strColor }]}>
-                                    {isDynamic && trend && trend !== 'neutral' ? 'FRZ EFF.' : 'FRZ'}
-                                  </Text>
-                                </View>
                               </View>
                             </View>
                           )}
